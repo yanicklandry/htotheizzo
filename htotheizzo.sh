@@ -1535,27 +1535,55 @@ BREW_DOCTOR_REPORT="$CACHE_STATE_DIR/brew-doctor.txt"
 declare -a BREW_DOCTOR_FIXES=()
 declare -a BREW_DOCTOR_WARNINGS=()
 
-# Turn the items listed under one brew doctor warning into suggested fixes.
-_brew_doctor_flush() {  # warning_number  mode  items...
-  local n="$1" mode="$2"; shift 2
-  (( $# > 0 )) || return 0
-  case "$mode" in
+# State of the brew doctor warning block being parsed.
+_BD_HEADLINE="" _BD_MODE="" _BD_ACTIONABLE=0
+declare -a _BD_ITEMS=() _BD_DEPS=() _BD_FIXES=()
+
+# Turn the items listed under the current block into suggested fixes.
+_brew_doctor_items_to_fixes() {
+  (( ${#_BD_ITEMS[@]} > 0 )) || return 0
+  case "$_BD_MODE" in
     link)
-      BREW_DOCTOR_FIXES+=("$n|brew link $*")
+      _BD_FIXES+=("brew link ${_BD_ITEMS[*]}")
       ;;
     deprecated)
       local f users
-      for f in "$@"; do
+      for f in "${_BD_ITEMS[@]}"; do
         users=$(brew uses --installed "$f" 2>/dev/null | tr '\n' ' ')
         users="${users% }"
         if [[ -n "$users" ]]; then
           log "brew doctor: deprecated $f is still needed by: $users; replace those first"
         else
-          BREW_DOCTOR_FIXES+=("$n|brew uninstall $f  # deprecated; first check nothing outside Homebrew (venvs, LaunchAgents) uses it")
+          _BD_FIXES+=("brew uninstall $f  # deprecated; first check nothing outside Homebrew (venvs, LaunchAgents) uses it")
         fi
       done
       ;;
+    deps)
+      _BD_DEPS+=("${_BD_ITEMS[@]}")
+      ;;
   esac
+  _BD_ITEMS=()
+}
+
+# End of a warning block: log it as a numbered summary warning with its
+# fixes. One exception: a "deprecated" warning that only lists formulae
+# installed as dependencies (e.g. icu4c versions other formulae still need)
+# has nothing to act on, so it is logged as info, not as a warning.
+_brew_doctor_end_block() {
+  _brew_doctor_items_to_fixes
+  if [[ -n "$_BD_HEADLINE" ]]; then
+    if (( _BD_ACTIONABLE == 0 && ${#_BD_FIXES[@]} == 0 && ${#_BD_DEPS[@]} > 0 )); then
+      log "brew doctor: deprecated dependencies ${_BD_DEPS[*]} (nothing to do until the formulae that need them move on)"
+    else
+      log "Warning: brew doctor: $_BD_HEADLINE"
+      local n=${#ERROR_LOG[@]} fix
+      BREW_DOCTOR_WARNINGS+=("$n|brew doctor: $_BD_HEADLINE")
+      for fix in ${_BD_FIXES[@]+"${_BD_FIXES[@]}"}; do
+        BREW_DOCTOR_FIXES+=("$n|$fix")
+      done
+    fi
+  fi
+  _BD_HEADLINE="" _BD_MODE="" _BD_ACTIONABLE=0 _BD_ITEMS=() _BD_DEPS=() _BD_FIXES=()
 }
 
 # Parse brew doctor output: each "Warning:" headline goes to the error summary,
@@ -1564,38 +1592,42 @@ _brew_doctor_flush() {  # warning_number  mode  items...
 # link` on these:" become one brew link; deprecated formulae become a brew
 # uninstall when nothing installed depends on them.
 _parse_brew_doctor() {  # output
-  local line mode="" n=0 re_warn='^Warning: (.*)$' re_cmd='^[[:space:]]+(brew .*)$' re_item='^[[:space:]]+([^[:space:]]+)$'
-  local -a items=()
+  local line re_warn='^Warning: (.*)$' re_cmd='^[[:space:]]+(brew .*)$' re_item='^[[:space:]]+([^[:space:]]+)$'
   while IFS= read -r line; do
     if [[ "$line" =~ $re_warn ]]; then
-      _brew_doctor_flush "$n" "$mode" ${items[@]+"${items[@]}"}
-      mode=""; items=()
-      local headline="brew doctor: ${BASH_REMATCH[1]}"
-      log "Warning: $headline"
-      n=${#ERROR_LOG[@]}
-      BREW_DOCTOR_WARNINGS+=("$n|$headline")
+      _brew_doctor_end_block
+      _BD_HEADLINE="${BASH_REMATCH[1]}"
     elif [[ "$line" == *'Run `brew link` on these:'* ]]; then
-      mode="link"
+      _brew_doctor_items_to_fixes; _BD_MODE="link"; _BD_ACTIONABLE=1
     elif [[ "$line" == *"find replacements for the following formulae"* ]]; then
-      mode="deprecated"
+      _brew_doctor_items_to_fixes; _BD_MODE="deprecated"; _BD_ACTIONABLE=1
     elif [[ "$line" == *"installed as dependencies"* ]]; then
-      # Info-only list (e.g. icu4c versions other formulae need): no fix.
-      _brew_doctor_flush "$n" "$mode" ${items[@]+"${items[@]}"}
-      mode=""; items=()
+      _brew_doctor_items_to_fixes; _BD_MODE="deps"
     elif [[ "$line" =~ $re_cmd ]]; then
-      BREW_DOCTOR_FIXES+=("$n|${BASH_REMATCH[1]}")
-    elif [[ -n "$mode" && "$line" =~ $re_item ]]; then
-      items+=("${BASH_REMATCH[1]}")
+      _BD_FIXES+=("${BASH_REMATCH[1]}"); _BD_ACTIONABLE=1
+    elif [[ -n "$_BD_MODE" && "$line" =~ $re_item ]]; then
+      _BD_ITEMS+=("${BASH_REMATCH[1]}")
+    elif [[ -n "$_BD_HEADLINE" && -z "$_BD_MODE" && "$line" =~ [^[:space:]] ]]; then
+      # Any other explanation text: an unknown warning kind, keep it.
+      _BD_ACTIONABLE=1
     fi
   done <<< "$1"
-  _brew_doctor_flush "$n" "$mode" ${items[@]+"${items[@]}"}
+  _brew_doctor_end_block
 }
 
-# Print the suggested fixes as "  #N  command", N matching the summary.
+# Print the suggested fixes as "  #N  command", N matching the summary, in
+# warning order; a warning with no known fix gets a placeholder line.
 _brew_doctor_fix_list() {
-  local fix
-  for fix in ${BREW_DOCTOR_FIXES[@]+"${BREW_DOCTOR_FIXES[@]}"}; do
-    printf '  #%s  %s\n' "${fix%%|*}" "${fix#*|}"
+  local w n fix found
+  for w in ${BREW_DOCTOR_WARNINGS[@]+"${BREW_DOCTOR_WARNINGS[@]}"}; do
+    n="${w%%|*}" found=0
+    for fix in ${BREW_DOCTOR_FIXES[@]+"${BREW_DOCTOR_FIXES[@]}"}; do
+      if [[ "${fix%%|*}" == "$n" ]]; then
+        printf '  #%s  %s\n' "$n" "${fix#*|}"
+        found=1
+      fi
+    done
+    (( found )) || printf '  #%s  (no command suggested; see the brew doctor output)\n' "$n"
   done
 }
 
@@ -1619,6 +1651,10 @@ check_brew_doctor() {
   fi
 
   _parse_brew_doctor "$out"
+  if (( ${#BREW_DOCTOR_WARNINGS[@]} == 0 )); then
+    rm -f "$BREW_DOCTOR_REPORT"   # only info-level findings: nothing to review
+    return 0
+  fi
   local fix
   for fix in ${BREW_DOCTOR_FIXES[@]+"${BREW_DOCTOR_FIXES[@]}"}; do
     log "Fix for warning #${fix%%|*}: ${fix#*|}"
@@ -1636,11 +1672,7 @@ check_brew_doctor() {
     done
     echo ""
     echo "== Suggested fixes (not run) =="
-    if (( ${#BREW_DOCTOR_FIXES[@]} > 0 )); then
-      _brew_doctor_fix_list
-    else
-      echo "  (none suggested; see the output below)"
-    fi
+    _brew_doctor_fix_list
     echo ""
     echo "== brew doctor output =="
     printf '%s\n' "$out"
@@ -1652,13 +1684,13 @@ check_brew_doctor() {
 # runs non-interactively, so it only advises: it never runs a fix.
 show_brew_doctor_hint() {
   [[ -f "$BREW_DOCTOR_REPORT" ]] || return 0
-  (( ${#BREW_DOCTOR_FIXES[@]} > 0 )) || return 0
+  (( ${#BREW_DOCTOR_WARNINGS[@]} > 0 )) || return 0
   echo "Suggested brew doctor fixes (#N = warning number above, not run):" >&2
   _brew_doctor_fix_list >&2
   echo "" >&2
   echo "Report: $BREW_DOCTOR_REPORT. To have Claude check each fix before you run it:" >&2
   echo "" >&2
-  echo "  claude -p \"Read $BREW_DOCTOR_REPORT from htotheizzo. For each numbered brew doctor warning, explain it, check whether its suggested fix is safe on this Mac (for example that nothing outside Homebrew, such as a venv or LaunchAgent, still uses a formula before uninstalling it), and end with the fix commands that are safe to run. Do not run any of them.\"" >&2
+  echo "  claude -p \"Read $BREW_DOCTOR_REPORT from htotheizzo. For each numbered brew doctor warning, explain it, propose a fix when none is suggested, check each fix is safe on this Mac (for example that nothing outside Homebrew, such as a venv or LaunchAgent, still uses a formula before uninstalling it), and end with the fix commands that are safe to run. Do not run any of them.\"" >&2
   echo "" >&2
 }
 
@@ -2940,7 +2972,7 @@ update() {
   # Send completion notification
   local error_count=${#ERROR_LOG[@]}
   local extra=""
-  if (( ${#BREW_DOCTOR_FIXES[@]} > 0 )); then extra+="; brew doctor fixes suggested"; fi
+  if (( ${#BREW_DOCTOR_WARNINGS[@]} > 0 )); then extra+="; see brew doctor fixes"; fi
   if (( SUDO_SKIPPED_COUNT > 0 )); then extra+="; $SUDO_SKIPPED_COUNT admin step(s) skipped"; fi
   if (( PENDING_OS_UPDATES > 0 )); then extra+="; macOS updates pending"; fi
   if [[ $error_count -eq 0 ]]; then
