@@ -163,6 +163,7 @@ help() {
   echo "  Examples: skip_brew=1  skip_sparkle=1  only_sparkle=1  only_brew=1 only_npm=1"
   echo "  force_weekly_cache_clean=1   Run the weekly Python/JS cache clean now"
   echo "  skip_antares_fda=1           Don't check antares' health app Full Disk Access grant"
+  echo "  skip_brew_doctor=1           Don't run brew doctor after the Homebrew update"
   echo "  force_antares_reinstall=1    Reinstall antares watchers even if their definitions did not change"
   echo "  spotlight_rebuild=1          Rebuild the Spotlight index this run (off by default)"
   echo "  WEEKLY_CACHE_CLEAN_DAYS=N    Days between weekly cache cleans (default 7)"
@@ -1522,6 +1523,119 @@ update_homebrew() {
       log "Brewfile is up to date"
     fi
   fi
+
+  check_brew_doctor
+}
+
+# brew doctor findings, filled by check_brew_doctor and shown at the end of the
+# run by show_brew_doctor_hint. Report only: fixes are suggested, never run.
+BREW_DOCTOR_REPORT="$CACHE_STATE_DIR/brew-doctor.txt"
+declare -a BREW_DOCTOR_FIXES=()
+
+# Turn the items listed under one brew doctor warning into suggested fixes.
+_brew_doctor_flush() {  # mode  items...
+  local mode="$1"; shift
+  (( $# > 0 )) || return 0
+  case "$mode" in
+    link)
+      BREW_DOCTOR_FIXES+=("brew link $*")
+      ;;
+    deprecated)
+      local f users
+      for f in "$@"; do
+        users=$(brew uses --installed "$f" 2>/dev/null | tr '\n' ' ')
+        users="${users% }"
+        if [[ -n "$users" ]]; then
+          log "brew doctor: deprecated $f is still needed by: $users; replace those first"
+        else
+          BREW_DOCTOR_FIXES+=("brew uninstall $f  # deprecated; first check nothing outside Homebrew (venvs, LaunchAgents) uses it")
+        fi
+      done
+      ;;
+  esac
+}
+
+# Parse brew doctor output: each "Warning:" headline goes to the error summary,
+# and its fix commands go to BREW_DOCTOR_FIXES. Commands brew prints itself
+# (indented "brew ..." lines) are kept as is; kegs listed under "Run `brew
+# link` on these:" become one brew link; deprecated formulae become a brew
+# uninstall when nothing installed depends on them.
+_parse_brew_doctor() {  # output
+  local line mode="" re_warn='^Warning: (.*)$' re_cmd='^[[:space:]]+(brew .*)$' re_item='^[[:space:]]+([^[:space:]]+)$'
+  local -a items=()
+  while IFS= read -r line; do
+    if [[ "$line" =~ $re_warn ]]; then
+      _brew_doctor_flush "$mode" ${items[@]+"${items[@]}"}
+      mode=""; items=()
+      log "Warning: brew doctor: ${BASH_REMATCH[1]}"
+    elif [[ "$line" == *'Run `brew link` on these:'* ]]; then
+      mode="link"
+    elif [[ "$line" == *"find replacements for the following formulae"* ]]; then
+      mode="deprecated"
+    elif [[ "$line" == *"installed as dependencies"* ]]; then
+      # Info-only list (e.g. icu4c versions other formulae need): no fix.
+      _brew_doctor_flush "$mode" ${items[@]+"${items[@]}"}
+      mode=""; items=()
+    elif [[ "$line" =~ $re_cmd ]]; then
+      BREW_DOCTOR_FIXES+=("${BASH_REMATCH[1]}")
+    elif [[ -n "$mode" && "$line" =~ $re_item ]]; then
+      items+=("${BASH_REMATCH[1]}")
+    fi
+  done <<< "$1"
+  _brew_doctor_flush "$mode" ${items[@]+"${items[@]}"}
+}
+
+check_brew_doctor() {
+  if [[ -n "${skip_brew_doctor:-}" ]]; then
+    log "Skipped brew doctor"
+    return 0
+  fi
+  if [[ -n "$MOCK_MODE" ]]; then
+    log "[MOCK] Would run: brew doctor"
+    return 0
+  fi
+
+  log "Running brew doctor..."
+  local out rc=0
+  out=$(brew doctor 2>&1) || rc=$?
+  if (( rc == 0 )); then
+    log "brew doctor: no issues"
+    rm -f "$BREW_DOCTOR_REPORT"
+    return 0
+  fi
+
+  _parse_brew_doctor "$out"
+  local fix
+  for fix in ${BREW_DOCTOR_FIXES[@]+"${BREW_DOCTOR_FIXES[@]}"}; do
+    log "Fix: $fix"
+  done
+
+  mkdir -p "$CACHE_STATE_DIR" 2>/dev/null || true
+  {
+    echo "brew doctor report from htotheizzo, $(date '+%Y-%m-%d %H:%M:%S')"
+    echo ""
+    echo "== Suggested fixes (not run) =="
+    if (( ${#BREW_DOCTOR_FIXES[@]} > 0 )); then
+      printf '%s\n' "${BREW_DOCTOR_FIXES[@]}"
+    else
+      echo "(none suggested; see the output below)"
+    fi
+    echo ""
+    echo "== brew doctor output =="
+    printf '%s\n' "$out"
+  } > "$BREW_DOCTOR_REPORT" 2>/dev/null || log "Note: could not write $BREW_DOCTOR_REPORT"
+}
+
+# Printed after the error summary: a ready-to-paste Claude prompt that reviews
+# the brew doctor report and runs each fix only once the user confirms it.
+show_brew_doctor_hint() {
+  [[ -f "$BREW_DOCTOR_REPORT" ]] || return 0
+  (( ${#BREW_DOCTOR_FIXES[@]} > 0 )) || return 0
+  echo "brew doctor suggested ${#BREW_DOCTOR_FIXES[@]} fix(es) (report: $BREW_DOCTOR_REPORT)." >&2
+  echo "To review and apply them with Claude, one confirmation per fix, run:" >&2
+  echo "" >&2
+  echo "  claude \"Read $BREW_DOCTOR_REPORT from htotheizzo. For each brew doctor warning, explain it and the suggested fix, check the fix is safe on this Mac (for example that nothing still uses a formula before uninstalling it), then ask me before running each fix.\"" >&2
+  echo "" >&2
 }
 
 
@@ -2798,10 +2912,12 @@ update() {
 
   # Show error summary
   show_error_summary
+  show_brew_doctor_hint
 
   # Send completion notification
   local error_count=${#ERROR_LOG[@]}
   local extra=""
+  if (( ${#BREW_DOCTOR_FIXES[@]} > 0 )); then extra+="; brew doctor fixes suggested"; fi
   if (( SUDO_SKIPPED_COUNT > 0 )); then extra+="; $SUDO_SKIPPED_COUNT admin step(s) skipped"; fi
   if (( PENDING_OS_UPDATES > 0 )); then extra+="; macOS updates pending"; fi
   if [[ $error_count -eq 0 ]]; then
