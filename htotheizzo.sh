@@ -1529,16 +1529,19 @@ update_homebrew() {
 
 # brew doctor findings, filled by check_brew_doctor and shown at the end of the
 # run by show_brew_doctor_hint. Report only: fixes are suggested, never run.
+# Each fix is stored as "N|command", N being its warning's number in the
+# end-of-run summary (its position in ERROR_LOG), so the two can be matched.
 BREW_DOCTOR_REPORT="$CACHE_STATE_DIR/brew-doctor.txt"
 declare -a BREW_DOCTOR_FIXES=()
+declare -a BREW_DOCTOR_WARNINGS=()
 
 # Turn the items listed under one brew doctor warning into suggested fixes.
-_brew_doctor_flush() {  # mode  items...
-  local mode="$1"; shift
+_brew_doctor_flush() {  # warning_number  mode  items...
+  local n="$1" mode="$2"; shift 2
   (( $# > 0 )) || return 0
   case "$mode" in
     link)
-      BREW_DOCTOR_FIXES+=("brew link $*")
+      BREW_DOCTOR_FIXES+=("$n|brew link $*")
       ;;
     deprecated)
       local f users
@@ -1548,7 +1551,7 @@ _brew_doctor_flush() {  # mode  items...
         if [[ -n "$users" ]]; then
           log "brew doctor: deprecated $f is still needed by: $users; replace those first"
         else
-          BREW_DOCTOR_FIXES+=("brew uninstall $f  # deprecated; first check nothing outside Homebrew (venvs, LaunchAgents) uses it")
+          BREW_DOCTOR_FIXES+=("$n|brew uninstall $f  # deprecated; first check nothing outside Homebrew (venvs, LaunchAgents) uses it")
         fi
       done
       ;;
@@ -1561,28 +1564,39 @@ _brew_doctor_flush() {  # mode  items...
 # link` on these:" become one brew link; deprecated formulae become a brew
 # uninstall when nothing installed depends on them.
 _parse_brew_doctor() {  # output
-  local line mode="" re_warn='^Warning: (.*)$' re_cmd='^[[:space:]]+(brew .*)$' re_item='^[[:space:]]+([^[:space:]]+)$'
+  local line mode="" n=0 re_warn='^Warning: (.*)$' re_cmd='^[[:space:]]+(brew .*)$' re_item='^[[:space:]]+([^[:space:]]+)$'
   local -a items=()
   while IFS= read -r line; do
     if [[ "$line" =~ $re_warn ]]; then
-      _brew_doctor_flush "$mode" ${items[@]+"${items[@]}"}
+      _brew_doctor_flush "$n" "$mode" ${items[@]+"${items[@]}"}
       mode=""; items=()
-      log "Warning: brew doctor: ${BASH_REMATCH[1]}"
+      local headline="brew doctor: ${BASH_REMATCH[1]}"
+      log "Warning: $headline"
+      n=${#ERROR_LOG[@]}
+      BREW_DOCTOR_WARNINGS+=("$n|$headline")
     elif [[ "$line" == *'Run `brew link` on these:'* ]]; then
       mode="link"
     elif [[ "$line" == *"find replacements for the following formulae"* ]]; then
       mode="deprecated"
     elif [[ "$line" == *"installed as dependencies"* ]]; then
       # Info-only list (e.g. icu4c versions other formulae need): no fix.
-      _brew_doctor_flush "$mode" ${items[@]+"${items[@]}"}
+      _brew_doctor_flush "$n" "$mode" ${items[@]+"${items[@]}"}
       mode=""; items=()
     elif [[ "$line" =~ $re_cmd ]]; then
-      BREW_DOCTOR_FIXES+=("${BASH_REMATCH[1]}")
+      BREW_DOCTOR_FIXES+=("$n|${BASH_REMATCH[1]}")
     elif [[ -n "$mode" && "$line" =~ $re_item ]]; then
       items+=("${BASH_REMATCH[1]}")
     fi
   done <<< "$1"
-  _brew_doctor_flush "$mode" ${items[@]+"${items[@]}"}
+  _brew_doctor_flush "$n" "$mode" ${items[@]+"${items[@]}"}
+}
+
+# Print the suggested fixes as "  #N  command", N matching the summary.
+_brew_doctor_fix_list() {
+  local fix
+  for fix in ${BREW_DOCTOR_FIXES[@]+"${BREW_DOCTOR_FIXES[@]}"}; do
+    printf '  #%s  %s\n' "${fix%%|*}" "${fix#*|}"
+  done
 }
 
 check_brew_doctor() {
@@ -1607,18 +1621,25 @@ check_brew_doctor() {
   _parse_brew_doctor "$out"
   local fix
   for fix in ${BREW_DOCTOR_FIXES[@]+"${BREW_DOCTOR_FIXES[@]}"}; do
-    log "Fix: $fix"
+    log "Fix for warning #${fix%%|*}: ${fix#*|}"
   done
 
   mkdir -p "$CACHE_STATE_DIR" 2>/dev/null || true
   {
     echo "brew doctor report from htotheizzo, $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "Warning numbers match the htotheizzo end-of-run summary."
+    echo ""
+    echo "== Warnings =="
+    local w
+    for w in ${BREW_DOCTOR_WARNINGS[@]+"${BREW_DOCTOR_WARNINGS[@]}"}; do
+      printf '  #%s  %s\n' "${w%%|*}" "${w#*|}"
+    done
     echo ""
     echo "== Suggested fixes (not run) =="
     if (( ${#BREW_DOCTOR_FIXES[@]} > 0 )); then
-      printf '%s\n' "${BREW_DOCTOR_FIXES[@]}"
+      _brew_doctor_fix_list
     else
-      echo "(none suggested; see the output below)"
+      echo "  (none suggested; see the output below)"
     fi
     echo ""
     echo "== brew doctor output =="
@@ -1626,18 +1647,20 @@ check_brew_doctor() {
   } > "$BREW_DOCTOR_REPORT" 2>/dev/null || log "Note: could not write $BREW_DOCTOR_REPORT"
 }
 
-# Printed after the error summary: a ready-to-paste Claude prompt that reviews
-# the brew doctor report and runs each fix only once the user confirms it.
+# Printed after the error summary: each fix under its summary warning number,
+# then a ready-to-paste claude -p prompt that reviews the report. claude -p
+# runs non-interactively, so it only advises: it never runs a fix.
 show_brew_doctor_hint() {
   [[ -f "$BREW_DOCTOR_REPORT" ]] || return 0
   (( ${#BREW_DOCTOR_FIXES[@]} > 0 )) || return 0
-  echo "brew doctor suggested ${#BREW_DOCTOR_FIXES[@]} fix(es) (report: $BREW_DOCTOR_REPORT)." >&2
-  echo "To review and apply them with Claude, one confirmation per fix, run:" >&2
+  echo "Suggested brew doctor fixes (#N = warning number above, not run):" >&2
+  _brew_doctor_fix_list >&2
   echo "" >&2
-  echo "  claude \"Read $BREW_DOCTOR_REPORT from htotheizzo. For each brew doctor warning, explain it and the suggested fix, check the fix is safe on this Mac (for example that nothing still uses a formula before uninstalling it), then ask me before running each fix.\"" >&2
+  echo "Report: $BREW_DOCTOR_REPORT. To have Claude check each fix before you run it:" >&2
+  echo "" >&2
+  echo "  claude -p \"Read $BREW_DOCTOR_REPORT from htotheizzo. For each numbered brew doctor warning, explain it, check whether its suggested fix is safe on this Mac (for example that nothing outside Homebrew, such as a venv or LaunchAgent, still uses a formula before uninstalling it), and end with the fix commands that are safe to run. Do not run any of them.\"" >&2
   echo "" >&2
 }
-
 
 mac_disk_maintenance() {
   log "Performing disk maintenance..."
