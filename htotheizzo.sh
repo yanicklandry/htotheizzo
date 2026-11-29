@@ -1954,12 +1954,23 @@ update() {
 
     # Install Apple Command Line Tools (necessary after an update)
     if [[ -z "${skip_xcode_select:-}" ]] && command_exists xcode-select; then
-      log "Updating Apple Command Line Tools..."
-      # Only when needed: "-license check" needs no sudo and exits 0 once accepted
-      if ! xcodebuild -license check >/dev/null 2>&1; then
-        sudo xcodebuild -license accept 2>/dev/null || log "Warning: xcodebuild license accept failed"
+      log "Checking Apple developer tools..."
+      local dev_dir
+      dev_dir=$(xcode-select -p 2>/dev/null || true)
+      if [[ -n "$dev_dir" && -d "$dev_dir" ]]; then
+        log "Developer tools OK: $dev_dir (updates come via softwareupdate)"
+        # The Xcode license only exists for a full Xcode; with the standalone
+        # Command Line Tools selected, xcodebuild refuses to run at all.
+        # "-license check" needs no sudo and exits 0 once accepted.
+        if [[ "$dev_dir" == *.app/Contents/Developer ]] && ! xcodebuild -license check >/dev/null 2>&1; then
+          sudo xcodebuild -license accept 2>/dev/null || log "Warning: xcodebuild license accept failed"
+        fi
+      elif [[ -n "$UNATTENDED" ]]; then
+        log "Warning: Command Line Tools missing; run 'xcode-select --install'"
+      else
+        # Opens Apple's installer dialog
+        xcode-select --install 2>/dev/null || log "Warning: xcode-select --install failed"
       fi
-      xcode-select --install 2>/dev/null || log "Command line tools already installed or installation failed"
     elif [[ -n "${skip_xcode_select:-}" ]]; then
       log "Skipped xcode-select"
     fi
