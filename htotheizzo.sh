@@ -163,6 +163,7 @@ help() {
   echo "  Examples: skip_brew=1  skip_sparkle=1  only_sparkle=1  only_brew=1 only_npm=1"
   echo "  force_weekly_cache_clean=1   Run the weekly Python/JS cache clean now"
   echo "  skip_antares_fda=1           Don't check antares' health app Full Disk Access grant"
+  echo "  skip_brew_doctor=1           Don't run brew doctor after the Homebrew update"
   echo "  force_antares_reinstall=1    Reinstall antares watchers even if their definitions did not change"
   echo "  spotlight_rebuild=1          Rebuild the Spotlight index this run (off by default)"
   echo "  WEEKLY_CACHE_CLEAN_DAYS=N    Days between weekly cache cleans (default 7)"
@@ -1522,8 +1523,176 @@ update_homebrew() {
       log "Brewfile is up to date"
     fi
   fi
+
+  check_brew_doctor
 }
 
+# brew doctor findings, filled by check_brew_doctor and shown at the end of the
+# run by show_brew_doctor_hint. Report only: fixes are suggested, never run.
+# Each fix is stored as "N|command", N being its warning's number in the
+# end-of-run summary (its position in ERROR_LOG), so the two can be matched.
+BREW_DOCTOR_REPORT="$CACHE_STATE_DIR/brew-doctor.txt"
+declare -a BREW_DOCTOR_FIXES=()
+declare -a BREW_DOCTOR_WARNINGS=()
+
+# State of the brew doctor warning block being parsed.
+_BD_HEADLINE="" _BD_MODE="" _BD_ACTIONABLE=0
+declare -a _BD_ITEMS=() _BD_DEPS=() _BD_FIXES=()
+
+# Turn the items listed under the current block into suggested fixes.
+_brew_doctor_items_to_fixes() {
+  (( ${#_BD_ITEMS[@]} > 0 )) || return 0
+  case "$_BD_MODE" in
+    link)
+      _BD_FIXES+=("brew link ${_BD_ITEMS[*]}")
+      ;;
+    deprecated)
+      local f users
+      for f in "${_BD_ITEMS[@]}"; do
+        users=$(brew uses --installed "$f" 2>/dev/null | tr '\n' ' ')
+        users="${users% }"
+        if [[ -n "$users" ]]; then
+          log "brew doctor: deprecated $f is still needed by: $users; replace those first"
+        else
+          _BD_FIXES+=("brew uninstall $f  # deprecated; first check nothing outside Homebrew (venvs, LaunchAgents) uses it")
+        fi
+      done
+      ;;
+    deps)
+      _BD_DEPS+=("${_BD_ITEMS[@]}")
+      ;;
+  esac
+  _BD_ITEMS=()
+}
+
+# End of a warning block: log it as a numbered summary warning with its
+# fixes. One exception: a "deprecated" warning that only lists formulae
+# installed as dependencies (e.g. icu4c versions other formulae still need)
+# has nothing to act on, so it is logged as info, not as a warning.
+_brew_doctor_end_block() {
+  _brew_doctor_items_to_fixes
+  if [[ -n "$_BD_HEADLINE" ]]; then
+    if (( _BD_ACTIONABLE == 0 && ${#_BD_FIXES[@]} == 0 && ${#_BD_DEPS[@]} > 0 )); then
+      log "brew doctor: deprecated dependencies ${_BD_DEPS[*]} (nothing to do until the formulae that need them move on)"
+    else
+      log "Warning: brew doctor: $_BD_HEADLINE"
+      local n=${#ERROR_LOG[@]} fix
+      BREW_DOCTOR_WARNINGS+=("$n|brew doctor: $_BD_HEADLINE")
+      for fix in ${_BD_FIXES[@]+"${_BD_FIXES[@]}"}; do
+        BREW_DOCTOR_FIXES+=("$n|$fix")
+      done
+    fi
+  fi
+  _BD_HEADLINE="" _BD_MODE="" _BD_ACTIONABLE=0 _BD_ITEMS=() _BD_DEPS=() _BD_FIXES=()
+}
+
+# Parse brew doctor output: each "Warning:" headline goes to the error summary,
+# and its fix commands go to BREW_DOCTOR_FIXES. Commands brew prints itself
+# (indented "brew ..." lines) are kept as is; kegs listed under "Run `brew
+# link` on these:" become one brew link; deprecated formulae become a brew
+# uninstall when nothing installed depends on them.
+_parse_brew_doctor() {  # output
+  local line re_warn='^Warning: (.*)$' re_cmd='^[[:space:]]+(brew .*)$' re_item='^[[:space:]]+([^[:space:]]+)$'
+  while IFS= read -r line; do
+    if [[ "$line" =~ $re_warn ]]; then
+      _brew_doctor_end_block
+      _BD_HEADLINE="${BASH_REMATCH[1]}"
+    elif [[ "$line" == *'Run `brew link` on these:'* ]]; then
+      _brew_doctor_items_to_fixes; _BD_MODE="link"; _BD_ACTIONABLE=1
+    elif [[ "$line" == *"find replacements for the following formulae"* ]]; then
+      _brew_doctor_items_to_fixes; _BD_MODE="deprecated"; _BD_ACTIONABLE=1
+    elif [[ "$line" == *"installed as dependencies"* ]]; then
+      _brew_doctor_items_to_fixes; _BD_MODE="deps"
+    elif [[ "$line" =~ $re_cmd ]]; then
+      _BD_FIXES+=("${BASH_REMATCH[1]}"); _BD_ACTIONABLE=1
+    elif [[ -n "$_BD_MODE" && "$line" =~ $re_item ]]; then
+      _BD_ITEMS+=("${BASH_REMATCH[1]}")
+    elif [[ -n "$_BD_HEADLINE" && -z "$_BD_MODE" && "$line" =~ [^[:space:]] ]]; then
+      # Any other explanation text: an unknown warning kind, keep it.
+      _BD_ACTIONABLE=1
+    fi
+  done <<< "$1"
+  _brew_doctor_end_block
+}
+
+# Print the suggested fixes as "  #N  command", N matching the summary, in
+# warning order; a warning with no known fix gets a placeholder line.
+_brew_doctor_fix_list() {
+  local w n fix found
+  for w in ${BREW_DOCTOR_WARNINGS[@]+"${BREW_DOCTOR_WARNINGS[@]}"}; do
+    n="${w%%|*}" found=0
+    for fix in ${BREW_DOCTOR_FIXES[@]+"${BREW_DOCTOR_FIXES[@]}"}; do
+      if [[ "${fix%%|*}" == "$n" ]]; then
+        printf '  #%s  %s\n' "$n" "${fix#*|}"
+        found=1
+      fi
+    done
+    (( found )) || printf '  #%s  (no command suggested; see the brew doctor output)\n' "$n"
+  done
+}
+
+check_brew_doctor() {
+  if [[ -n "${skip_brew_doctor:-}" ]]; then
+    log "Skipped brew doctor"
+    return 0
+  fi
+  if [[ -n "$MOCK_MODE" ]]; then
+    log "[MOCK] Would run: brew doctor"
+    return 0
+  fi
+
+  log "Running brew doctor..."
+  local out rc=0
+  out=$(brew doctor 2>&1) || rc=$?
+  if (( rc == 0 )); then
+    log "brew doctor: no issues"
+    rm -f "$BREW_DOCTOR_REPORT"
+    return 0
+  fi
+
+  _parse_brew_doctor "$out"
+  if (( ${#BREW_DOCTOR_WARNINGS[@]} == 0 )); then
+    rm -f "$BREW_DOCTOR_REPORT"   # only info-level findings: nothing to review
+    return 0
+  fi
+  local fix
+  for fix in ${BREW_DOCTOR_FIXES[@]+"${BREW_DOCTOR_FIXES[@]}"}; do
+    log "Fix for warning #${fix%%|*}: ${fix#*|}"
+  done
+
+  mkdir -p "$CACHE_STATE_DIR" 2>/dev/null || true
+  {
+    echo "brew doctor report from htotheizzo, $(date '+%Y-%m-%d %H:%M:%S')"
+    echo "Warning numbers match the htotheizzo end-of-run summary."
+    echo ""
+    echo "== Warnings =="
+    local w
+    for w in ${BREW_DOCTOR_WARNINGS[@]+"${BREW_DOCTOR_WARNINGS[@]}"}; do
+      printf '  #%s  %s\n' "${w%%|*}" "${w#*|}"
+    done
+    echo ""
+    echo "== Suggested fixes (not run) =="
+    _brew_doctor_fix_list
+    echo ""
+    echo "== brew doctor output =="
+    printf '%s\n' "$out"
+  } > "$BREW_DOCTOR_REPORT" 2>/dev/null || log "Note: could not write $BREW_DOCTOR_REPORT"
+}
+
+# Printed after the error summary: each fix under its summary warning number,
+# then a ready-to-paste claude -p prompt that reviews the report. claude -p
+# runs non-interactively, so it only advises: it never runs a fix.
+show_brew_doctor_hint() {
+  [[ -f "$BREW_DOCTOR_REPORT" ]] || return 0
+  (( ${#BREW_DOCTOR_WARNINGS[@]} > 0 )) || return 0
+  echo "Suggested brew doctor fixes (#N = warning number above, not run):" >&2
+  _brew_doctor_fix_list >&2
+  echo "" >&2
+  echo "Report: $BREW_DOCTOR_REPORT. To have Claude check each fix before you run it:" >&2
+  echo "" >&2
+  echo "  claude -p \"Read $BREW_DOCTOR_REPORT from htotheizzo. For each numbered brew doctor warning, explain it, propose a fix when none is suggested, check each fix is safe on this Mac (for example that nothing outside Homebrew, such as a venv or LaunchAgent, still uses a formula before uninstalling it), and end with the fix commands that are safe to run. Do not run any of them.\"" >&2
+  echo "" >&2
+}
 
 mac_disk_maintenance() {
   log "Performing disk maintenance..."
@@ -2798,10 +2967,12 @@ update() {
 
   # Show error summary
   show_error_summary
+  show_brew_doctor_hint
 
   # Send completion notification
   local error_count=${#ERROR_LOG[@]}
   local extra=""
+  if (( ${#BREW_DOCTOR_WARNINGS[@]} > 0 )); then extra+="; see brew doctor fixes"; fi
   if (( SUDO_SKIPPED_COUNT > 0 )); then extra+="; $SUDO_SKIPPED_COUNT admin step(s) skipped"; fi
   if (( PENDING_OS_UPDATES > 0 )); then extra+="; macOS updates pending"; fi
   if [[ $error_count -eq 0 ]]; then
