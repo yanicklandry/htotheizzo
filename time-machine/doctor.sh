@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Time Machine doctor: checks your backup health and reports issues.
 # Run as: bash doctor.sh   (no sudo needed for most checks)
+# Exits 1 when there is at least one [fail]; htotheizzo.sh puts those lines in
+# its end-of-run summary. A drive that is not plugged in is only [info].
 
 set -uo pipefail
 
-BACKUP_VOLUME="/Volumes/Backup"
+BACKUP_VOLUME="${TM_BACKUP_VOLUME:-/Volumes/Backup}"  # override is for tests
 WARN_FREE_GB=50      # warn if Backup volume has less than this free
 WARN_DAYS_SINCE=7    # warn if last backup is older than this many days
 
@@ -28,7 +30,7 @@ echo -e "\n${BOLD}Drive${NC}"
 if [[ -d "$BACKUP_VOLUME" ]]; then
     pass "Backup volume mounted at $BACKUP_VOLUME"
 else
-    fail "Backup volume not found at $BACKUP_VOLUME (drive not plugged in?)"
+    info "Backup volume not found at $BACKUP_VOLUME (drive not plugged in?)"
 fi
 
 # ── 2. Disk space ────────────────────────────────────────────────────────────
@@ -60,10 +62,11 @@ if [[ -z "$TM_DEST" ]]; then
         info "Destination: ${TM_NAME:-unknown}"
     fi
 else
-    if [[ "$TM_DEST" == "$BACKUP_VOLUME"* ]]; then
+    # One line per mounted destination: any of them may be the backup volume
+    if grep -qF "$BACKUP_VOLUME" <<< "$TM_DEST"; then
         pass "Destination points to $BACKUP_VOLUME"
     else
-        warn "Destination is '$TM_DEST', not $BACKUP_VOLUME"
+        fail "Destination is '$TM_DEST', not $BACKUP_VOLUME"
     fi
 fi
 
@@ -75,7 +78,9 @@ if [[ -d "$BACKUP_VOLUME/Backups.backupdb" ]]; then
         ! -name '*.inProgress' 2>/dev/null | sort | tail -1)
 fi
 
-if [[ -z "$LATEST" ]]; then
+if [[ ! -d "$BACKUP_VOLUME" ]]; then
+    info "Drive not plugged in: last backup not checked."
+elif [[ -z "$LATEST" ]]; then
     fail "No completed backup found on $BACKUP_VOLUME"
 else
     SNAP=$(basename "$LATEST")
@@ -148,7 +153,9 @@ done
 # ── summary ──────────────────────────────────────────────────────────────────
 echo ""
 echo "────────────────────────────────────────────"
-if (( ISSUES == 0 && WARNINGS == 0 )); then
+if (( ISSUES == 0 && WARNINGS == 0 )) && [[ ! -d "$BACKUP_VOLUME" ]]; then
+    echo -e "${CYAN}No issues found; drive not plugged in, so space and backups were not checked.${NC}"
+elif (( ISSUES == 0 && WARNINGS == 0 )); then
     echo -e "${GREEN}All checks passed.${NC}"
 elif (( ISSUES == 0 )); then
     echo -e "${YELLOW}${WARNINGS} warning(s), no critical issues.${NC}"
@@ -156,3 +163,5 @@ else
     echo -e "${RED}${ISSUES} issue(s), ${WARNINGS} warning(s). Review above.${NC}"
 fi
 echo ""
+
+exit $(( ISSUES > 0 ? 1 : 0 ))

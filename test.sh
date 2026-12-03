@@ -652,6 +652,7 @@ test_sparkle_delegation() {
     output=$(ANTARES_DIR="$fixture_dir/antares" \
              SPARKLE_APP_DIRS="$fixture_dir/Applications" \
              STUB_SENTINEL="$sentinel" \
+             MOCK_MODE='' only_sparkle=1 HOME="$fixture_dir/home" skip_notifications=1 \
              SKIP_SUDO=1 \
              skip_file_logging=1 \
              skip_softwareupdate=1 skip_xcode_select=1 skip_disk_maintenance=1 \
@@ -709,6 +710,7 @@ test_sparkle_antares_ignore() {
              ANTARES_HOME="$antares_home" \
              SPARKLE_APP_DIRS="$fixture_dir/Applications" \
              STUB_SENTINEL="$sentinel" \
+             MOCK_MODE='' only_sparkle=1 HOME="$fixture_dir/home" skip_notifications=1 \
              SKIP_SUDO=1 \
              skip_file_logging=1 \
              skip_softwareupdate=1 skip_xcode_select=1 skip_disk_maintenance=1 \
@@ -803,6 +805,7 @@ test_sparkle_failure_tolerance() {
              SPARKLE_APP_DIRS="$fixture_dir/Applications" \
              STUB_SENTINEL="$sentinel" \
              STUB_EXIT_CODE=1 \
+             MOCK_MODE='' only_sparkle=1 HOME="$fixture_dir/home" skip_notifications=1 \
              SKIP_SUDO=1 \
              skip_file_logging=1 \
              skip_softwareupdate=1 skip_xcode_select=1 skip_disk_maintenance=1 \
@@ -931,6 +934,7 @@ run_unattended_fast() {
         return 99
     fi
     PATH="$STUB_BIN:$PATH" HOME="$TEST_DIR/home" \
+        MOCK_MODE='' SKIP_SUDO='' \
         skip_file_logging=1 skip_self_update=1 \
         ./htotheizzo.sh --unattended
 }
@@ -1275,6 +1279,176 @@ run_unattended_sudo_tests() {
     test_help_lists_sudoers_flags
 }
 
+# ============================================================================
+# TIME MACHINE DOCTOR SUMMARY TESTS (issue #30)
+# ============================================================================
+
+# Copy htotheizzo.sh into a temp dir so it picks up that dir's
+# time-machine/doctor.sh (a stub, or a copy of the real one). make_sudo_stubs
+# supplies the stub osascript that records the notification; tmutil is stubbed
+# too, so the real doctor never reads this Mac's backup setup.
+#   STUB_TM_DEST: text printed by "tmutil destinationinfo"
+make_tm_fixture() {
+    make_sudo_stubs
+    : > "$STUB_CALLS"
+    TM_DIR=$(mktemp -d "$TEST_DIR/tm.XXXXXX")
+    mkdir -p "$TM_DIR/time-machine"
+    cp htotheizzo.sh "$TM_DIR/"
+    cat > "$STUB_BIN/tmutil" <<'STUB'
+#!/bin/bash
+case "${1:-}" in
+  destinationinfo) printf '%b' "${STUB_TM_DEST:-}" ;;
+  isexcluded) echo "[Excluded] ${2:-}" ;;
+esac
+exit 0
+STUB
+    chmod +x "$STUB_BIN/tmutil"
+}
+
+# Stub doctor: prints the given "tag message" lines, colored like the real
+# one, then exits with the given status. Usage: write_stub_doctor 1 "fail x" ...
+write_stub_doctor() {
+    local status="$1" entry
+    shift
+    {
+        echo '#!/usr/bin/env bash'
+        for entry in "$@"; do
+            printf 'echo -e %q\n' "  \\033[0;31m[${entry%% *}]\\033[0m ${entry#* }"
+        done
+        echo "exit $status"
+    } > "$TM_DIR/time-machine/doctor.sh"
+}
+
+# Run only the Time Machine section of the fixture copy, in mock mode
+run_tm_fixture() {
+    PATH="$STUB_BIN:$PATH" HOME="$TEST_DIR/home" MOCK_MODE=1 SKIP_SUDO=1 \
+        skip_file_logging=1 only_time_machine=1 "$TM_DIR/htotheizzo.sh" 2>&1
+}
+
+strip_ansi() {
+    sed $'s/\033\\[[0-9;]*m//g'
+}
+
+# Numbered entries of show_error_summary
+tm_summary_entries() {
+    grep -E '^  [0-9]+\. ' <<< "$1" || true
+}
+
+# Appends to $fails unless the run's summary and notification are warning free
+assert_tm_clean() {  # label  output
+    [[ -z "$(tm_summary_entries "$2")" ]] || fails+=" $1:summary[$(tm_summary_entries "$2")]"
+    [[ "$2" == *"All updates completed successfully with no errors!"* ]] || fails+=" $1:no-success"
+    grep -q 'Updates completed with' "$STUB_CALLS" && fails+=" $1:notification-warned"
+    return 0
+}
+
+test_tm_issues_reach_summary() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "Time Machine issues: exactly one Warning in summary and notification"
+
+    make_tm_fixture
+    write_stub_doctor 1 "info Backup volume not found" "fail Destination is local snapshot" \
+        "warn Only 3G free" "fail No completed backup"
+    local out plain rc fails=""
+    out=$(run_tm_fixture) && rc=0 || rc=$?
+    plain=$(strip_ansi <<< "$out")
+
+    [[ $rc -eq 0 ]] || fails+=" exit=$rc"
+    local expected="  1. Warning: Time Machine: 2 issue(s) (Destination is local snapshot; No completed backup)"
+    [[ "$(tm_summary_entries "$out")" == "$expected" ]] || fails+=" summary[$(tm_summary_entries "$out")]"
+    grep -q 'Updates completed with 1 warning(s)' "$STUB_CALLS" || fails+=" notification"
+    local line
+    for line in "[info] Backup volume not found" "[fail] Destination is local snapshot" "[warn] Only 3G free" "[fail] No completed backup"; do
+        [[ "$plain" == *"$line"* ]] || fails+=" not-logged[$line]"
+    done
+
+    # A doctor that dies without reporting anything must not look healthy
+    : > "$STUB_CALLS"
+    write_stub_doctor 3 "pass Drive mounted"
+    out=$(run_tm_fixture) || true
+    [[ "$(tm_summary_entries "$out")" == "  1. Warning: Time Machine doctor failed (exit 3)" ]] || fails+=" crash[$(tm_summary_entries "$out")]"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Two failures reported as one summary warning; a crashed doctor warns too"
+    else
+        log_fail "Time Machine issues:$fails"
+    fi
+}
+
+test_tm_drive_missing_is_info() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "Time Machine drive not plugged in: info only"
+
+    make_tm_fixture
+    cp time-machine/doctor.sh "$TM_DIR/time-machine/"
+    local out plain fails=""
+    out=$(TM_BACKUP_VOLUME="$TM_DIR/unplugged" \
+          STUB_TM_DEST='Name          : Backup\nKind          : Local\n' run_tm_fixture) || fails+=" exit=$?"
+    plain=$(strip_ansi <<< "$out")
+    [[ "$plain" == *"[info] Backup volume not found at $TM_DIR/unplugged (drive not plugged in?)"* ]] || fails+=" no-info-line"
+    [[ "$plain" == *"[fail]"* ]] && fails+=" fail-line"
+    [[ "$plain" == *"All checks passed."* ]] && fails+=" claims-all-passed"
+    assert_tm_clean unplugged "$out"
+
+    # The wrong destination still warns while the drive is away, on its own
+    : > "$STUB_CALLS"
+    out=$(TM_BACKUP_VOLUME="$TM_DIR/unplugged" \
+          STUB_TM_DEST='Name          : Macintosh HD\nKind          : Local\n' run_tm_fixture) || fails+=" exit2=$?"
+    local entries; entries=$(tm_summary_entries "$out")
+    [[ "$entries" == "  1. Warning: Time Machine: 1 issue(s) (Destination is local 'Macintosh HD' snapshot"* ]] || fails+=" wrong-dest[$entries]"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Missing drive alone is silent; wrong destination still warns"
+    else
+        log_fail "Time Machine unplugged:$fails"
+    fi
+}
+
+test_tm_clean_doctor() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "Time Machine healthy or advisory only: no warning; drive problems warn"
+
+    make_tm_fixture
+    write_stub_doctor 0 "pass Drive mounted" "warn Not excluded: x" "info Destination: Backup"
+    local out fails=""
+    out=$(run_tm_fixture) || fails+=" exit=$?"
+    assert_tm_clean stub "$out"
+
+    # Real doctor against a healthy fake volume
+    : > "$STUB_CALLS"
+    cp time-machine/doctor.sh "$TM_DIR/time-machine/"
+    local vol="$TM_DIR/Backup"
+    mkdir -p "$vol/Backups.backupdb/mac/$(date +%Y-%m-%d)-000000"
+    out=$(TM_BACKUP_VOLUME="$vol" STUB_TM_DEST="Mount Point   : $vol\n" run_tm_fixture) || fails+=" exit2=$?"
+    [[ "$(strip_ansi <<< "$out")" == *"[pass] Destination points to $vol"* ]] || fails+=" real-doctor-not-run-on-fake-volume"
+    assert_tm_clean healthy "$out"
+
+    # Second destination listed first: the backup volume is still configured
+    : > "$STUB_CALLS"
+    out=$(TM_BACKUP_VOLUME="$vol" STUB_TM_DEST="Mount Point   : /Volumes/Other\nMount Point   : $vol\n" run_tm_fixture) || fails+=" exit3=$?"
+    assert_tm_clean two-destinations "$out"
+
+    # Drive present, destination elsewhere and no completed backup: both count
+    : > "$STUB_CALLS"
+    rm -rf "$vol/Backups.backupdb"
+    out=$(TM_BACKUP_VOLUME="$vol" STUB_TM_DEST='Mount Point   : /Volumes/Other\n' run_tm_fixture) || fails+=" exit4=$?"
+    local expected="  1. Warning: Time Machine: 2 issue(s) (Destination is '/Volumes/Other', not $vol; No completed backup found on $vol)"
+    [[ "$(tm_summary_entries "$out")" == "$expected" ]] || fails+=" broken[$(tm_summary_entries "$out")]"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Healthy and advisory runs stay silent; real drive problems warn once"
+    else
+        log_fail "Time Machine clean:$fails"
+    fi
+}
+
+run_time_machine_tests() {
+    log_section "Time Machine doctor summary"
+    test_tm_issues_reach_summary
+    test_tm_drive_missing_is_info
+    test_tm_clean_doctor
+}
+
 print_summary() {
     echo ""
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -1322,6 +1496,12 @@ main() {
         cleanup
         print_summary && exit 0 || exit 1
     fi
+    # TEST_ONLY=tm runs just the Time Machine doctor tests
+    if [[ "${TEST_ONLY:-}" == "tm" ]]; then
+        run_time_machine_tests
+        cleanup
+        print_summary && exit 0 || exit 1
+    fi
 
     log_section "Skip Flags & CLI"
     test_skip_flags
@@ -1357,6 +1537,7 @@ main() {
     test_sparkle_regression
 
     run_unattended_sudo_tests
+    run_time_machine_tests
 
     cleanup
 

@@ -2050,7 +2050,34 @@ run_time_machine_doctor() {
   fi
 
   log "Running Time Machine health check..."
-  bash "$doctor" 2>&1 | while IFS= read -r line; do log "$line"; done || true
+  # Captured, not piped into the loop: a pipe runs it in a subshell, where the
+  # ERROR_LOG entries log() adds would be lost.
+  local output status=0 line
+  output=$(bash "$doctor" 2>&1) || status=$?
+  while IFS= read -r line; do
+    # Indented so a stray tool message can't add its own summary entry
+    case "$line" in Warning:*|Error:*) line="  $line" ;; esac
+    log "$line"
+  done <<< "$output"
+
+  # Only [fail] lines are real problems and reach the summary, as one entry;
+  # [warn] and [info] stay in the log.
+  local plain
+  # shellcheck disable=SC2001  # strips ANSI colors; needs a real regex
+  plain=$(sed $'s/\033\\[[0-9;]*m//g' <<< "$output")
+  local count=0 details="" re_fail='^[[:space:]]*\[fail\][[:space:]]*(.*)$'
+  while IFS= read -r line; do
+    if [[ "$line" =~ $re_fail ]]; then
+      count=$((count + 1))
+      details+="${details:+; }${BASH_REMATCH[1]}"
+    fi
+  done <<< "$plain"
+
+  if (( count > 0 )); then
+    log "Warning: Time Machine: $count issue(s) ($details)"
+  elif (( status != 0 )); then
+    log "Warning: Time Machine doctor failed (exit $status)"
+  fi
 }
 
 update_itself() {
