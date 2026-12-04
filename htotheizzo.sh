@@ -89,11 +89,39 @@ show_error_summary() {
     fi
 }
 
-# Execute command or mock it
+# --- Mock mode -------------------------------------------------------------
+# MOCK_MODE (--mock, --dry-run) must never change anything on the machine.
+# Every command that installs, upgrades, deletes, cleans, restarts, opens an
+# app or writes a setting goes through mutate (argv form), maybe_run (string
+# form), run_with_fallback or _run_cleanup. Under MOCK_MODE they log
+# "[MOCK] Would run: ..." and return 0 without running anything. Read-only
+# probes (--version, brew outdated, docker info, ...) are called directly.
+# With MOCK_MODE off, mutate "$@" runs exactly the same command as before.
+
+# Log a [MOCK] line. Inside $(... 2>&1) captures it still reaches the
+# terminal through fd 7 (the run's stderr, opened by update() in mock mode).
+_mock_log() {
+    if { true >&7; } 2>/dev/null; then
+        log "[MOCK] $1" 2>&7
+    else
+        log "[MOCK] $1"
+    fi
+}
+
+# Run a command that changes state, or only log it in mock mode
+mutate() {
+    if [[ -n "${MOCK_MODE:-}" ]]; then
+        _mock_log "Would run: $*"
+        return 0
+    fi
+    "$@"
+}
+
+# Same as mutate, for a command given as one string (evaluated)
 maybe_run() {
     local cmd="$1"
-    if [[ -n "$MOCK_MODE" ]]; then
-        log "[MOCK] Would run: $cmd"
+    if [[ -n "${MOCK_MODE:-}" ]]; then
+        _mock_log "Would run: $cmd"
         return 0
     else
         eval "$cmd"
@@ -122,7 +150,13 @@ run_with_fallback() {
   local cmd="$1"
   local description="$2"
   local silent="${3:-false}"
-  
+
+  # Every caller passes a command that changes state
+  if [[ -n "${MOCK_MODE:-}" ]]; then
+    _mock_log "Would run: $cmd"
+    return 0
+  fi
+
   if [[ "$silent" == "true" ]]; then
     if ! eval "$cmd" >/dev/null 2>&1; then
       log "Warning: $description failed"
@@ -180,9 +214,19 @@ help() {
   echo "For more info: https://github.com/yanicklandry/htotheizzo"
 }
 
-# Returns true if any only_* variable is set to a non-empty value
+# Returns true if any exported only_* variable is set to a non-empty value.
+# Loops over exported names (compgen -e) in this shell: the old
+# `env | grep -q` could return false under pipefail when grep quit early and
+# env died of SIGPIPE, and then an only_ run would run every section.
+# Exported only, like env: locals such as only_var below never count.
 _only_mode_active() {
-  env | grep -qE '^only_[a-z_]+=.+'
+  local name
+  for name in $(compgen -e); do
+    case "$name" in
+      only_*) [[ "$name" =~ ^only_[a-z0-9_]+$ && -n "${!name}" ]] && return 0 ;;
+    esac
+  done
+  return 1
 }
 
 # Returns 0 (run) or 1 (skip) for a named section/tool, respecting skip_ and only_ vars.
@@ -349,6 +393,11 @@ setup_file_logging() {
     log "Skipped file_logging"
     return 0
   fi
+  # Rotation moves and deletes old logs, and --status reads them
+  if [[ -n "${MOCK_MODE:-}" ]]; then
+    _mock_log "Would log to ${LOG_FILE:-${HOME}/logs/htotheizzo.log} (file logging and rotation are off in mock mode)"
+    return 0
+  fi
 
   # Set default log file location
   local log_dir="${HOME}/logs"
@@ -407,6 +456,11 @@ send_notification() {
   local title="$1"
   local message="$2"
   local notification_sent=false
+
+  if [[ -n "${MOCK_MODE:-}" ]]; then
+    _mock_log "Would send notification: $title - $message"
+    return 0
+  fi
 
   # macOS notifications
   if [[ "$OSTYPE" == "darwin"* ]] && command -v osascript >/dev/null 2>&1; then
@@ -564,6 +618,11 @@ _path_size() {
 _run_cleanup() {
   local label="$1" limit="$2"
   shift 2
+  # Every caller passes a deleting command
+  if [[ -n "${MOCK_MODE:-}" ]]; then
+    _mock_log "Would run ($label): $*"
+    return 0
+  fi
   local errfile rc=0
   errfile=$(mktemp "${TMPDIR:-/tmp}/htotheizzo-cleanup.XXXXXX") || errfile=/dev/null
 
@@ -1214,12 +1273,14 @@ create_system_snapshot() {
 
       local snapshot_name="htotheizzo-$(date +%Y%m%d-%H%M%S)"
 
-      if sudo tmutil localsnapshot 2>/dev/null; then
+      if mutate sudo tmutil localsnapshot 2>/dev/null; then
         log "Snapshot created successfully"
         log "To restore: Use Time Machine or run 'tmutil listlocalsnapshots /' to see snapshots"
 
         # Save snapshot info for potential rollback
-        echo "$snapshot_name" > /tmp/htotheizzo_last_snapshot.txt
+        if [[ -z "${MOCK_MODE:-}" ]]; then
+          echo "$snapshot_name" > /tmp/htotheizzo_last_snapshot.txt
+        fi
       else
         log "Warning: Failed to create Time Machine snapshot"
         log "Note: Snapshots require APFS filesystem and may need full disk access"
@@ -1298,13 +1359,13 @@ update_apt() {
   export DEBIAN_FRONTEND=noninteractive
   
   # Execute apt commands directly instead of using eval
-  sudo apt -y update || log "Warning: 'apt update' failed"
-  sudo apt -y upgrade || log "Warning: 'apt upgrade' failed"
-  sudo apt -y dist-upgrade || log "Warning: 'apt dist-upgrade' failed"
-  sudo apt -y autoremove || log "Warning: 'apt autoremove' failed"
-  sudo apt -y autoclean || log "Warning: 'apt autoclean' failed"
-  sudo apt -y clean || log "Warning: 'apt clean' failed"
-  sudo apt-get autoremove --purge -y || log "Warning: 'apt-get autoremove --purge' failed"
+  mutate sudo apt -y update || log "Warning: 'apt update' failed"
+  mutate sudo apt -y upgrade || log "Warning: 'apt upgrade' failed"
+  mutate sudo apt -y dist-upgrade || log "Warning: 'apt dist-upgrade' failed"
+  mutate sudo apt -y autoremove || log "Warning: 'apt autoremove' failed"
+  mutate sudo apt -y autoclean || log "Warning: 'apt autoclean' failed"
+  mutate sudo apt -y clean || log "Warning: 'apt clean' failed"
+  mutate sudo apt-get autoremove --purge -y || log "Warning: 'apt-get autoremove --purge' failed"
   
   # Clean up package lists
   run_with_fallback "sudo rm -rf /var/lib/apt/lists/*" "package lists cleanup" true
@@ -1315,7 +1376,7 @@ update_snap() {
     log "Available Snap updates:"
     snap refresh --list 2>/dev/null || true
     log "Updating Snap packages..."
-    sudo snap refresh || log "Warning: snap refresh failed"
+    mutate sudo snap refresh || log "Warning: snap refresh failed"
     
     log "Clearing old Snaps"
     # Safer approach to removing disabled snaps
@@ -1328,7 +1389,7 @@ update_snap() {
     if [[ -n "$disabled_snaps" ]]; then
       echo "$disabled_snaps" | while read -r snapname revision; do
         if [[ -n "$snapname" && -n "$revision" ]]; then
-          sudo snap remove "$snapname" --revision="$revision" || log "Warning: failed to remove $snapname revision $revision"
+          mutate sudo snap remove "$snapname" --revision="$revision" || log "Warning: failed to remove $snapname revision $revision"
         fi
       done
     fi
@@ -1338,31 +1399,31 @@ update_snap() {
 update_flatpak() {
   if command_exists flatpak; then
     log "Updating Flatpak packages..."
-    sudo flatpak update -y || log "Warning: flatpak update failed"
-    sudo flatpak uninstall --unused -y || log "Warning: flatpak cleanup failed"
+    mutate sudo flatpak update -y || log "Warning: flatpak update failed"
+    mutate sudo flatpak uninstall --unused -y || log "Warning: flatpak cleanup failed"
   fi
 }
 
 update_bun() {
   if command_exists bun; then
     log "Updating Bun..."
-    bun upgrade || log "Warning: bun upgrade failed"
+    mutate bun upgrade || log "Warning: bun upgrade failed"
     log "Updating Bun global packages..."
-    bun pm global upgrade 2>/dev/null || log "Warning: bun global upgrade failed"
+    mutate bun pm global upgrade 2>/dev/null || log "Warning: bun global upgrade failed"
   fi
 }
 
 clean_logs() {
   if command_exists journalctl; then
     log "Cleaning logs using journalctl..."
-    sudo journalctl --vacuum-time=3d || log "Warning: journalctl cleanup failed"
+    mutate sudo journalctl --vacuum-time=3d || log "Warning: journalctl cleanup failed"
   fi
 }
 
 update_vscode_ext() {
   if command_exists code; then
     log "Updating VS Code Extensions..."
-    code --update-extensions || log "Warning: VS Code extension update failed"
+    mutate code --update-extensions || log "Warning: VS Code extension update failed"
   fi
 }
 
@@ -1385,7 +1446,7 @@ update_gsd() {
   # Run from $HOME so claude is not inside a code folder (avoids workspace prompts)
   # --dangerously-skip-permissions bypasses all interactive permission checks
   # --print runs non-interactively and exits when done
-  (cd "$HOME" && claude --dangerously-skip-permissions --print /gsd-update) \
+  (cd "$HOME" && mutate claude --dangerously-skip-permissions --print /gsd-update) \
     || log "Warning: GSD update failed"
 }
 
@@ -1447,12 +1508,12 @@ update_homebrew() {
     brew outdated --greedy || log "Warning: brew outdated failed"
 
     if [[ -n "${VERBOSE_MODE:-}" ]]; then
-      brew upgrade --cask --greedy || log "Warning: brew cask upgrade failed"
+      mutate brew upgrade --cask --greedy || log "Warning: brew cask upgrade failed"
     else
       # Capture cask upgrade output to extract error details
       local cask_output
       local cask_exit_code=0
-      cask_output=$(brew upgrade --cask --greedy 2>&1) || cask_exit_code=$?
+      cask_output=$(mutate brew upgrade --cask --greedy 2>&1) || cask_exit_code=$?
 
       if [[ $cask_exit_code -ne 0 ]]; then
         local failed_casks=$(echo "$cask_output" | grep -oE "Cask '[^']+'" | sed "s/Cask '//" | sed "s/'$//" | tr '\n' ', ' | sed 's/,$//')
@@ -1475,11 +1536,11 @@ update_homebrew() {
   fi
 
   if [[ -n "${VERBOSE_MODE:-}" ]]; then
-    brew upgrade || log "Warning: brew upgrade failed"
+    mutate brew upgrade || log "Warning: brew upgrade failed"
   else
     local _brew_upgrade_log="${TMPDIR:-/tmp}/htotheizzo-brew-upgrade-$(date +%Y%m%d-%H%M%S).log"
     local _brew_upgrade_out _brew_upgrade_exit=0
-    _brew_upgrade_out=$(brew upgrade 2>&1) || _brew_upgrade_exit=$?
+    _brew_upgrade_out=$(mutate brew upgrade 2>&1) || _brew_upgrade_exit=$?
     printf '%s\n' "$_brew_upgrade_out" | grep -E "^(==>|Error:|Warning:|✔|✘)" || true
     if [[ $_brew_upgrade_exit -ne 0 ]]; then
       printf '%s\n' "$_brew_upgrade_out" > "$_brew_upgrade_log"
@@ -1494,7 +1555,7 @@ update_homebrew() {
     fi
   fi
   local _cleanup_out _cleanup_exit=0
-  _cleanup_out=$(brew cleanup -s 2>&1) || _cleanup_exit=$?
+  _cleanup_out=$(mutate brew cleanup -s 2>&1) || _cleanup_exit=$?
   printf '%s\n' "$_cleanup_out"
   if [[ $_cleanup_exit -ne 0 ]]; then
     if printf '%s\n' "$_cleanup_out" | grep -q "Permission denied"; then
@@ -1510,7 +1571,7 @@ update_homebrew() {
       log "Warning: brew cleanup failed"
     fi
   fi
-  brew autoremove || log "Warning: brew autoremove failed"
+  mutate brew autoremove || log "Warning: brew autoremove failed"
 
   # Reconcile installed packages against Brewfile if one exists
   local brewfile="${HOMEBREW_BUNDLE_FILE:-$HOME/.Brewfile}"
@@ -1518,7 +1579,7 @@ update_homebrew() {
   if [[ -f "$brewfile" ]]; then
     log "Checking Brewfile: $brewfile"
     if ! brew bundle check --file="$brewfile" 2>/dev/null; then
-      brew bundle install --file="$brewfile" || log "Warning: brew bundle install failed"
+      mutate brew bundle install --file="$brewfile" || log "Warning: brew bundle install failed"
     else
       log "Brewfile is up to date"
     fi
@@ -1698,11 +1759,11 @@ mac_disk_maintenance() {
   log "Performing disk maintenance..."
   
   # Verify disk integrity
-  sudo /usr/sbin/diskutil verifyVolume / || log "Warning: disk verification failed"
+  mutate sudo /usr/sbin/diskutil verifyVolume / || log "Warning: disk verification failed"
   
   # Clear memory caches
   log "Clearing memory caches..."
-  sudo /usr/sbin/purge || log "Warning: memory purge failed"
+  mutate sudo /usr/sbin/purge || log "Warning: memory purge failed"
   
   # Clear user caches
   log "Clearing user caches..."
@@ -2015,22 +2076,22 @@ mac_system_maintenance() {
   # gone from current macOS, and they execute scripts from directories that
   # can be user-writable, so they are not run here.)
   log "Updating locate database..."
-  sudo /usr/libexec/locate.updatedb || log "Warning: locate database update failed"
+  mutate sudo /usr/libexec/locate.updatedb || log "Warning: locate database update failed"
   
   # Flush DNS cache
   log "Flushing DNS cache..."
-  sudo /usr/bin/dscacheutil -flushcache || log "Warning: DNS cache flush failed"
+  mutate sudo /usr/bin/dscacheutil -flushcache || log "Warning: DNS cache flush failed"
   run_with_fallback "sudo /usr/bin/killall -HUP mDNSResponder" "mDNSResponder restart" true || true
 }
 
 mac_spotlight_rebuild() {
   log "Rebuilding Spotlight index..."
-  sudo mdutil -E / || log "Warning: Spotlight rebuild failed"
+  mutate sudo mdutil -E / || log "Warning: Spotlight rebuild failed"
 }
 
 mac_reset_launchpad() {
   log "Resetting Launchpad..."
-  defaults write com.apple.dock ResetLaunchPad -bool true
+  mutate defaults write com.apple.dock ResetLaunchPad -bool true
   run_with_fallback "killall Dock" "Dock restart" true
 }
 
@@ -2095,7 +2156,7 @@ update_itself() {
   fi
   
   log "Running git pull..."
-  if git pull; then
+  if mutate git pull; then
     log "Successfully updated htotheizzo"
   else
     log "Warning: git pull failed"
@@ -2105,6 +2166,11 @@ update_itself() {
 }
 
 update() {
+  # Mock mode: [MOCK] lines reach the terminal even from inside $(... 2>&1)
+  # and Homebrew's read-only probes (brew outdated, brew bundle check) do not
+  # auto-update Homebrew itself.
+  if [[ -n "${MOCK_MODE:-}" ]]; then exec 7>&2; export HOMEBREW_NO_AUTO_UPDATE=1; fi
+
   # Set up file logging first (before other operations)
   setup_file_logging
 
@@ -2116,9 +2182,13 @@ update() {
   if [[ -n "${MOCK_MODE:-}" || -n "${SKIP_SUDO:-}" ]]; then
     log "Mock mode: Skipping sudo authentication"
     if [[ -n "${MOCK_MODE:-}" ]]; then
-      # Some sections call sudo directly rather than through maybe_run; in
-      # mock mode nothing may run as root.
-      sudo() { log "MOCK: sudo $*"; return 0; }
+      # Second line of defense behind mutate: commands that act outside this
+      # process and have no read-only use here never run in mock mode, even
+      # from a call site that forgot mutate. Nothing may run as root.
+      sudo() { _mock_log "Would run: sudo $*"; return 0; }
+      open() { _mock_log "Would run: open $*"; return 0; }
+      osascript() { _mock_log "Would run: osascript $*"; return 0; }
+      killall() { _mock_log "Would run: killall $*"; return 0; }
     fi
   elif [[ -n "$UNATTENDED" ]]; then
     _trim_launchd_log
@@ -2198,13 +2268,13 @@ update() {
         # Command Line Tools selected, xcodebuild refuses to run at all.
         # "-license check" needs no sudo and exits 0 once accepted.
         if [[ "$dev_dir" == *.app/Contents/Developer ]] && ! xcodebuild -license check >/dev/null 2>&1; then
-          sudo xcodebuild -license accept 2>/dev/null || log "Warning: xcodebuild license accept failed"
+          mutate sudo xcodebuild -license accept 2>/dev/null || log "Warning: xcodebuild license accept failed"
         fi
       elif [[ -n "$UNATTENDED" ]]; then
         log "Warning: Command Line Tools missing; run 'xcode-select --install'"
       else
         # Opens Apple's installer dialog
-        xcode-select --install 2>/dev/null || log "Warning: xcode-select --install failed"
+        mutate xcode-select --install 2>/dev/null || log "Warning: xcode-select --install failed"
       fi
     elif [[ -n "${skip_xcode_select:-}" ]]; then
       log "Skipped xcode-select"
@@ -2215,13 +2285,13 @@ update() {
 
       # Homebrew services cleanup
       log "Cleaning up Homebrew services..."
-      brew services cleanup || log "Warning: brew services cleanup failed"
+      mutate brew services cleanup || log "Warning: brew services cleanup failed"
     fi
 
     # CocoaPods update (iOS/macOS development)
     if command_exists pod; then
       log "Updating CocoaPods repositories..."
-      pod repo update || log "Warning: pod repo update failed"
+      mutate pod repo update || log "Warning: pod repo update failed"
     fi
 
     if [[ -z "${skip_softwareupdate:-}" ]] && command_exists softwareupdate; then
@@ -2259,7 +2329,7 @@ update() {
       # --stdinpass if it's stashed in Keychain ahead of time (one-time setup):
       #   security add-generic-password -a "$THISUSER" -s htotheizzo-softwareupdate -w
       local su_pass=""
-      if [[ "$found_major_upgrade" -eq 1 && "$(uname -m)" == "arm64" ]]; then
+      if [[ "$found_major_upgrade" -eq 1 && "$(uname -m)" == "arm64" && -z "${MOCK_MODE:-}" ]]; then
         su_pass=$(security find-generic-password -a "$THISUSER" -s htotheizzo-softwareupdate -w 2>/dev/null || true)
         if [[ -z "$su_pass" ]]; then
           log "⚠ A major macOS upgrade is available; it needs a separate password beyond sudo/Touch ID."
@@ -2271,12 +2341,12 @@ update() {
 
       if [[ -n "$su_pass" ]]; then
         log "Installing major macOS upgrade non-interactively via --stdinpass"
-        sudo softwareupdate --install --all --verbose --user "$THISUSER" --stdinpass <<< "$su_pass" || log "Warning: softwareupdate failed"
+        mutate sudo softwareupdate --install --all --verbose --user "$THISUSER" --stdinpass <<< "$su_pass" || log "Warning: softwareupdate failed"
         su_pass=""
       elif [[ -n "${skip_softwareupdate_major:-}" ]]; then
-        sudo softwareupdate --install --recommended --verbose || log "Warning: softwareupdate failed"
+        mutate sudo softwareupdate --install --recommended --verbose || log "Warning: softwareupdate failed"
       else
-        sudo softwareupdate --install --all --verbose || log "Warning: softwareupdate failed"
+        mutate sudo softwareupdate --install --all --verbose || log "Warning: softwareupdate failed"
       fi
       fi
     elif [[ -n "${skip_softwareupdate:-}" ]]; then
@@ -2287,13 +2357,13 @@ update() {
     if command_exists mas; then
       log "Updating Mac App Store..."
       MAS_NO_AUTO_INDEX=1
-      mas upgrade || log "Warning: mas upgrade failed"
+      mutate mas upgrade || log "Warning: mas upgrade failed"
     fi
 
     # Update Microsoft Office
     if [ -d "/Library/Application Support/Microsoft/MAU2.0/Microsoft AutoUpdate.app" ]; then
       log "Opening Microsoft AutoUpdate..."
-      open "/Library/Application Support/Microsoft/MAU2.0/Microsoft AutoUpdate.app" || log "Warning: failed to open Microsoft AutoUpdate"
+      mutate open "/Library/Application Support/Microsoft/MAU2.0/Microsoft AutoUpdate.app" || log "Warning: failed to open Microsoft AutoUpdate"
     fi
 
     if should_run antares; then
@@ -2367,7 +2437,7 @@ update() {
     # update
     update_linux
     if command_exists rpi-update; then
-      rpi-update || log "Warning: rpi-update failed"
+      mutate rpi-update || log "Warning: rpi-update failed"
     fi
 
   else
@@ -2389,23 +2459,23 @@ update() {
   if ! _only_mode_active; then progress "Updating shell and dev tools"; fi
   if command_exists kav; then
     log "Updating Kaspersky Security Tools..."
-    kav update || log "Warning: kav update failed"
+    mutate kav update || log "Warning: kav update failed"
   fi
 
   if command_exists omz; then
     log "Updating Oh My ZSH..."
-    omz update --unattended || log "Warning: omz update failed"
+    mutate omz update --unattended || log "Warning: omz update failed"
   fi
 
   if command_exists apm; then
     log "Updating Atom packages (apm)..."
-    apm update --no-confirm || log "Warning: apm update failed"
+    mutate apm update --no-confirm || log "Warning: apm update failed"
   fi
 
   if ! _only_mode_active; then progress "Updating JavaScript/Node.js tools"; fi
   if command_exists npm; then
     log "Updating npm..."
-    npm install -g npm || log "Warning: npm self-update failed"
+    mutate npm install -g npm || log "Warning: npm self-update failed"
     
     log "Updating npm global packages..."
     # Get list of outdated global packages and update them
@@ -2416,22 +2486,22 @@ update() {
       echo "$outdated_packages" | while read -r package; do
         if [[ -n "$package" ]]; then
           log "Updating global package: $package"
-          npm install -g "$package@latest" || log "Warning: failed to update $package"
+          mutate npm install -g "$package@latest" || log "Warning: failed to update $package"
         fi
       done
     else
       # Fallback method if jq is not available
       log "Checking for outdated global packages..."
-      npm update -g || log "Warning: npm global update failed"
+      mutate npm update -g || log "Warning: npm global update failed"
     fi
     
     if weekly_cache_clean_due; then
       progress "Cleaning npm cache (weekly)"
-      npm cache clean --force || log "Warning: npm cache clean failed"
+      mutate npm cache clean --force || log "Warning: npm cache clean failed"
     else
       # Daily: garbage-collect unneeded data and check integrity, keep the rest
       progress "Verifying npm cache"
-      npm cache verify || log "Warning: npm cache verify failed"
+      mutate npm cache verify || log "Warning: npm cache verify failed"
     fi
   fi
 
@@ -2450,38 +2520,38 @@ update() {
       log "Yarn Classic $yarn_version is the final 1.x release (frozen); no update needed"
     elif command_exists corepack; then
       log "Updating yarn via corepack..."
-      corepack enable || log "Warning: corepack enable failed"
-      corepack prepare yarn@stable --activate || log "Warning: corepack yarn update failed"
+      mutate corepack enable || log "Warning: corepack enable failed"
+      mutate corepack prepare yarn@stable --activate || log "Warning: corepack yarn update failed"
     elif command_exists npm; then
       log "Attempting yarn update via npm..."
-      npm install -g yarn --force || log "Warning: yarn update via npm failed"
+      mutate npm install -g yarn --force || log "Warning: yarn update via npm failed"
     else
       log "Yarn found but no update method available; skipping"
     fi
     if weekly_cache_clean_due; then
       progress "Cleaning yarn cache (weekly)"
-      yarn cache clean || log "Warning: yarn cache clean failed"
+      mutate yarn cache clean || log "Warning: yarn cache clean failed"
     else
       log "yarn cache kept (weekly clean not due)"
     fi
   fi
 
   if command_exists nvm; then
-    nvm install stable
-    nvm use stable
-    nvm alias default stable
+    mutate nvm install stable
+    mutate nvm use stable
+    mutate nvm alias default stable
   fi
 
   # Volta (Node version manager)
   if command_exists volta; then
     log "Updating Volta managed Node to latest LTS..."
-    volta install node@lts || log "Warning: volta install node@lts failed"
+    mutate volta install node@lts || log "Warning: volta install node@lts failed"
   fi
 
   # fnm (Fast Node Manager)
   if command_exists fnm; then
     log "Updating fnm managed Node to latest LTS..."
-    fnm install --lts || log "Warning: fnm install --lts failed"
+    mutate fnm install --lts || log "Warning: fnm install --lts failed"
   fi
 
   if ! _only_mode_active; then progress "Updating Python tools"; fi
@@ -2491,7 +2561,7 @@ update() {
 
     local pip_output
     local pip_exit_code=0
-    pip_output=$(pip install --upgrade pip --user 2>&1) || pip_exit_code=$?
+    pip_output=$(mutate pip install --upgrade pip --user 2>&1) || pip_exit_code=$?
 
     if [[ $pip_exit_code -ne 0 ]]; then
       # Self-update failure is non-critical; pip is updated via Python/Homebrew
@@ -2506,12 +2576,12 @@ update() {
     local pip_packages
     pip_packages=$(pip freeze --user | cut -d'=' -f1 2>/dev/null || echo "")
     if [[ -n "$pip_packages" ]]; then
-      echo "$pip_packages" | xargs -n1 pip install -U --user || log "Warning: pip package updates failed"
+      mutate xargs -n1 pip install -U --user <<< "$pip_packages" || log "Warning: pip package updates failed"
     fi
     export PIP_REQUIRE_VIRTUALENV=true
     if weekly_cache_clean_due; then
       progress "Purging pip cache (weekly)"
-      pip cache purge || log "Warning: pip cache purge failed"
+      mutate pip cache purge || log "Warning: pip cache purge failed"
     else
       log "pip cache kept (weekly purge not due)"
     fi
@@ -2523,7 +2593,7 @@ update() {
 
     local pip3_output
     local pip3_exit_code=0
-    pip3_output=$(python3 -m pip install --upgrade pip --user 2>&1) || pip3_exit_code=$?
+    pip3_output=$(mutate python3 -m pip install --upgrade pip --user 2>&1) || pip3_exit_code=$?
 
     if [[ $pip3_exit_code -ne 0 ]]; then
       # Self-update failure is non-critical; pip3 is updated via Python/Homebrew
@@ -2538,12 +2608,12 @@ update() {
     local pip3_packages
     pip3_packages=$(pip3 freeze --user | cut -d'=' -f1 2>/dev/null || echo "")
     if [[ -n "$pip3_packages" ]]; then
-      echo "$pip3_packages" | xargs -n1 pip3 install -U --user || log "Warning: pip3 package updates failed"
+      mutate xargs -n1 pip3 install -U --user <<< "$pip3_packages" || log "Warning: pip3 package updates failed"
     fi
     export PIP_REQUIRE_VIRTUALENV=true
     if weekly_cache_clean_due; then
       progress "Purging pip3 cache (weekly)"
-      pip3 cache purge || log "Warning: pip3 cache purge failed"
+      mutate pip3 cache purge || log "Warning: pip3 cache purge failed"
     else
       log "pip3 cache kept (weekly purge not due)"
     fi
@@ -2552,7 +2622,7 @@ update() {
   if command_exists pipenv; then
     if weekly_cache_clean_due; then
       progress "Clearing pipenv cache (weekly)"
-      pipenv --clear || log "Warning: pipenv --clear failed"
+      mutate pipenv --clear || log "Warning: pipenv --clear failed"
     else
       log "pipenv cache kept (weekly clean not due)"
     fi
@@ -2564,7 +2634,7 @@ update() {
     log "Checking Rust toolchain status..."
     rustup check 2>/dev/null || true
     log "Updating Rust toolchain..."
-    rustup update || log "Warning: rustup update failed"
+    mutate rustup update || log "Warning: rustup update failed"
   fi
 
   if command_exists cargo; then
@@ -2573,18 +2643,18 @@ update() {
     # Check if cargo-update is installed for updating cargo packages
     if echo "$cargo_installed" | grep -q "cargo-update"; then
       log "Updating cargo-installed packages..."
-      cargo install-update -a || log "Warning: cargo install-update failed"
+      mutate cargo install-update -a || log "Warning: cargo install-update failed"
     fi
     if echo "$cargo_installed" | grep -q "cargo-cache"; then
       progress "Cleaning cargo cache"
-      cargo cache --autoclean || log "Warning: cargo cache autoclean failed"
+      mutate cargo cache --autoclean || log "Warning: cargo cache autoclean failed"
     fi
   fi
 
   # pnpm updates
   if command_exists pnpm; then
     log "Updating pnpm global packages..."
-    pnpm update -g || log "Warning: pnpm global update failed"
+    mutate pnpm update -g || log "Warning: pnpm global update failed"
   fi
 
   # Deno updates
@@ -2594,15 +2664,15 @@ update() {
     if [[ "$deno_path" =~ (/opt/homebrew|/usr/local|/home/linuxbrew) ]]; then
       log "Skipping deno upgrade (managed by Homebrew)"
     else
-      deno upgrade || log "Warning: deno upgrade failed"
+      mutate deno upgrade || log "Warning: deno upgrade failed"
     fi
   fi
 
   # Composer (PHP) updates
   if command_exists composer; then
     log "Updating Composer global packages..."
-    composer global update || log "Warning: composer global update failed"
-    composer clear-cache || log "Warning: composer cache clear failed"
+    mutate composer global update || log "Warning: composer global update failed"
+    mutate composer clear-cache || log "Warning: composer cache clear failed"
   fi
 
   # Container cleanup (Docker Desktop, OrbStack, Podman)
@@ -2619,9 +2689,9 @@ update() {
       else
         log "Cleaning up Docker containers..."
       fi
-      docker system prune -af --volumes || log "Warning: docker system prune failed"
+      mutate docker system prune -af --volumes || log "Warning: docker system prune failed"
       progress "Pruning Docker builder cache"
-      docker builder prune -f || log "Warning: docker builder prune failed"
+      mutate docker builder prune -f || log "Warning: docker builder prune failed"
     fi
   elif command_exists podman; then
     # Podman without docker alias - check if running
@@ -2629,22 +2699,22 @@ update() {
       log "Podman command found but service is not running (skipping cleanup)"
     else
       log "Cleaning up Podman containers..."
-      podman system prune -af --volumes || log "Warning: podman system prune failed"
+      mutate podman system prune -af --volumes || log "Warning: podman system prune failed"
     fi
   fi
 
   # asdf version manager
   if command_exists asdf; then
     log "Updating asdf..."
-    asdf update || log "Warning: asdf update failed"
-    asdf plugin update --all || log "Warning: asdf plugin update failed"
+    mutate asdf update || log "Warning: asdf update failed"
+    mutate asdf plugin update --all || log "Warning: asdf plugin update failed"
   fi
 
   # pyenv version manager
   if command_exists pyenv; then
     log "Updating pyenv..."
     if [[ -d "$(pyenv root)/.git" ]]; then
-      cd "$(pyenv root)" && git pull && cd - >/dev/null || log "Warning: pyenv update failed"
+      cd "$(pyenv root)" && mutate git pull && cd - >/dev/null || log "Warning: pyenv update failed"
     fi
   fi
 
@@ -2652,69 +2722,69 @@ update() {
   if command_exists rbenv; then
     log "Updating rbenv..."
     if [[ -d "$(rbenv root)/.git" ]]; then
-      cd "$(rbenv root)" && git pull && cd - >/dev/null || log "Warning: rbenv update failed"
+      cd "$(rbenv root)" && mutate git pull && cd - >/dev/null || log "Warning: rbenv update failed"
     fi
     # Update ruby-build plugin if it exists
     if [[ -d "$(rbenv root)/plugins/ruby-build/.git" ]]; then
-      cd "$(rbenv root)/plugins/ruby-build" && git pull && cd - >/dev/null || log "Warning: ruby-build update failed"
+      cd "$(rbenv root)/plugins/ruby-build" && mutate git pull && cd - >/dev/null || log "Warning: ruby-build update failed"
     fi
   fi
 
   # SDKMAN version manager
   if command_exists sdk; then
     log "Updating SDKMAN..."
-    sdk selfupdate || log "Warning: sdk selfupdate failed"
-    sdk update || log "Warning: sdk update failed"
+    mutate sdk selfupdate || log "Warning: sdk selfupdate failed"
+    mutate sdk update || log "Warning: sdk update failed"
   fi
 
   # tfenv (Terraform version manager)
   if command_exists tfenv; then
     log "Updating tfenv..."
     if [[ -d "$HOME/.tfenv/.git" ]]; then
-      cd "$HOME/.tfenv" && git pull && cd - >/dev/null || log "Warning: tfenv update failed"
+      cd "$HOME/.tfenv" && mutate git pull && cd - >/dev/null || log "Warning: tfenv update failed"
     fi
   fi
 
   # Flutter
   if command_exists flutter; then
     log "Updating Flutter..."
-    flutter upgrade || log "Warning: flutter upgrade failed"
+    mutate flutter upgrade || log "Warning: flutter upgrade failed"
   fi
 
   # Conda/Mamba
   if command_exists conda; then
     log "Updating Conda packages..."
-    conda update --all -y || log "Warning: conda update failed"
+    mutate conda update --all -y || log "Warning: conda update failed"
   fi
 
   if command_exists mamba; then
     log "Updating Mamba packages..."
-    mamba update --all -y || log "Warning: mamba update failed"
+    mutate mamba update --all -y || log "Warning: mamba update failed"
   fi
 
   # Helm
   if command_exists helm; then
     log "Updating Helm repositories..."
-    helm repo update || log "Warning: helm repo update failed"
+    mutate helm repo update || log "Warning: helm repo update failed"
   fi
 
   # tmux plugin manager
   if [[ -d "$HOME/.tmux/plugins/tpm" ]]; then
     log "Updating tmux plugins..."
-    "$HOME/.tmux/plugins/tpm/bin/update_plugins" all || log "Warning: tmux plugin update failed"
+    mutate "$HOME/.tmux/plugins/tpm/bin/update_plugins" all || log "Warning: tmux plugin update failed"
   fi
 
   # CPAN (Perl) - skipped by default due to macOS hardened runtime issues
   # To enable: unset skip_cpan before running or remove skip_cpan=1
   if [[ -z "${skip_cpan:-1}" ]] && command_exists cpan; then
     log "Updating CPAN modules..."
-    cpan -u || log "Warning: cpan update failed"
+    mutate cpan -u || log "Warning: cpan update failed"
   fi
 
   # Go/Golang updates
   if command_exists go; then
     log "Updating Go toolchain..."
-    go install golang.org/dl/go@latest || log "Warning: go toolchain update failed"
+    mutate go install golang.org/dl/go@latest || log "Warning: go toolchain update failed"
 
     # Update globally installed go packages (if any)
     if [[ -d "$HOME/go/bin" ]]; then
@@ -2727,13 +2797,13 @@ update() {
   # Poetry (Python dependency manager)
   if command_exists poetry; then
     log "Updating Poetry..."
-    poetry self-update || log "Warning: poetry self-update failed"
+    mutate poetry self-update || log "Warning: poetry self-update failed"
   fi
 
   # PDM (Python dependency manager)
   if command_exists pdm; then
     log "Updating PDM..."
-    pdm self update || log "Warning: pdm self update failed"
+    mutate pdm self update || log "Warning: pdm self update failed"
   fi
 
   # uv (Fast Python package installer and uvx tool runner)
@@ -2744,7 +2814,7 @@ update() {
       log "Skipping uv self-update (managed by Homebrew)"
     else
       log "Updating uv (includes uvx)..."
-      uv self update || log "Warning: uv self update failed"
+      mutate uv self update || log "Warning: uv self update failed"
     fi
     if weekly_cache_clean_due; then
       progress "Cleaning uv cache (weekly)"
@@ -2759,19 +2829,19 @@ update() {
   # pixi (Fast multi-language package manager built on conda ecosystem)
   if command_exists pixi; then
     log "Updating pixi..."
-    pixi self-update || log "Warning: pixi self-update failed"
+    mutate pixi self-update || log "Warning: pixi self-update failed"
   fi
 
   # GitHub CLI
   if command_exists gh; then
     log "Updating GitHub CLI..."
-    gh extension upgrade --all || log "Warning: gh extension upgrade failed"
+    mutate gh extension upgrade --all || log "Warning: gh extension upgrade failed"
   fi
 
   # Google Cloud SDK
   if command_exists gcloud; then
     log "Updating Google Cloud SDK..."
-    gcloud components update --quiet || log "Warning: gcloud components update failed"
+    mutate gcloud components update --quiet || log "Warning: gcloud components update failed"
   fi
 
   # AWS CLI (v2 doesn't have auto-update via CLI, managed by package managers)
@@ -2782,7 +2852,7 @@ update() {
   # Azure CLI
   if command_exists az; then
     log "Updating Azure CLI..."
-    az upgrade --yes || log "Warning: az upgrade failed"
+    mutate az upgrade --yes || log "Warning: az upgrade failed"
   fi
 
   # kubectl (Kubernetes CLI)
@@ -2794,62 +2864,62 @@ update() {
   # MacPorts (alternative to Homebrew on macOS)
   if command_exists port; then
     log "Updating MacPorts..."
-    sudo port selfupdate || log "Warning: port selfupdate failed"
-    sudo port upgrade outdated || log "Warning: port upgrade failed"
+    mutate sudo port selfupdate || log "Warning: port selfupdate failed"
+    mutate sudo port upgrade outdated || log "Warning: port upgrade failed"
   fi
 
   # Nix package manager
   if command_exists nix-env; then
     log "Updating Nix packages..."
-    nix-channel --update || log "Warning: nix-channel update failed"
-    nix-env -u || log "Warning: nix-env upgrade failed"
+    mutate nix-channel --update || log "Warning: nix-channel update failed"
+    mutate nix-env -u || log "Warning: nix-env upgrade failed"
   fi
 
   # mise (formerly rtx) - polyglot version manager
   if command_exists mise; then
     log "Updating mise..."
-    mise self-update || log "Warning: mise self-update failed"
-    mise plugins update || log "Warning: mise plugins update failed"
-    mise upgrade || log "Warning: mise upgrade (tool versions) failed"
+    mutate mise self-update || log "Warning: mise self-update failed"
+    mutate mise plugins update || log "Warning: mise plugins update failed"
+    mutate mise upgrade || log "Warning: mise upgrade (tool versions) failed"
   fi
 
   # proto - multi-language version manager (Rust-based alternative to asdf/mise)
   if command_exists proto; then
     log "Updating proto..."
-    proto upgrade || log "Warning: proto upgrade failed"
-    proto plugin upgrade || log "Warning: proto plugin upgrade failed"
+    mutate proto upgrade || log "Warning: proto upgrade failed"
+    mutate proto plugin upgrade || log "Warning: proto plugin upgrade failed"
   fi
 
   # pkgx - run anything, anywhere package runner
   if command_exists pkgx; then
     log "Updating pkgx..."
-    pkgx --sync || log "Warning: pkgx sync failed"
+    mutate pkgx --sync || log "Warning: pkgx sync failed"
   fi
 
   # Zinit (Zsh plugin manager)
   if [[ -d "$HOME/.local/share/zinit/zinit.git" ]]; then
     log "Updating Zinit..."
-    zinit self-update || log "Warning: zinit self-update failed"
-    zinit update --all || log "Warning: zinit update failed"
+    mutate zinit self-update || log "Warning: zinit self-update failed"
+    mutate zinit update --all || log "Warning: zinit update failed"
   fi
 
   # Antibody (Zsh plugin manager)
   if command_exists antibody; then
     log "Updating Antibody..."
-    antibody update || log "Warning: antibody update failed"
+    mutate antibody update || log "Warning: antibody update failed"
   fi
 
   # Antigen (Zsh plugin manager)
   if [[ -f "$HOME/.antigen/antigen.zsh" ]]; then
     log "Updating Antigen plugins..."
     # Antigen updates itself and plugins on next shell load
-    antigen update || log "Warning: antigen update failed"
+    mutate antigen update || log "Warning: antigen update failed"
   fi
 
   # Fisher (Fish shell plugin manager)
   if command_exists fisher; then
     log "Updating Fisher plugins..."
-    fisher update || log "Warning: fisher update failed"
+    mutate fisher update || log "Warning: fisher update failed"
   fi
 
   # Starship prompt
@@ -2861,14 +2931,14 @@ update() {
   # tldr (tealdeer) — refresh offline page cache
   if command_exists tldr; then
     log "Updating tldr page cache..."
-    tldr --update || log "Warning: tldr --update failed"
+    mutate tldr --update || log "Warning: tldr --update failed"
   fi
 
   # jenv (Java version manager)
   if command_exists jenv; then
     log "Updating jenv..."
     if [[ -d "$HOME/.jenv/.git" ]]; then
-      cd "$HOME/.jenv" && git pull && cd - >/dev/null || log "Warning: jenv update failed"
+      cd "$HOME/.jenv" && mutate git pull && cd - >/dev/null || log "Warning: jenv update failed"
     fi
   fi
 
@@ -2876,7 +2946,7 @@ update() {
   if command_exists goenv; then
     log "Updating goenv..."
     if [[ -d "$(goenv root)/.git" ]]; then
-      cd "$(goenv root)" && git pull && cd - >/dev/null || log "Warning: goenv update failed"
+      cd "$(goenv root)" && mutate git pull && cd - >/dev/null || log "Warning: goenv update failed"
     fi
   fi
 
@@ -2884,18 +2954,18 @@ update() {
   if command_exists nodenv; then
     log "Updating nodenv..."
     if [[ -d "$(nodenv root)/.git" ]]; then
-      cd "$(nodenv root)" && git pull && cd - >/dev/null || log "Warning: nodenv update failed"
+      cd "$(nodenv root)" && mutate git pull && cd - >/dev/null || log "Warning: nodenv update failed"
     fi
     # Update node-build plugin if it exists
     if [[ -d "$(nodenv root)/plugins/node-build/.git" ]]; then
-      cd "$(nodenv root)/plugins/node-build" && git pull && cd - >/dev/null || log "Warning: node-build update failed"
+      cd "$(nodenv root)/plugins/node-build" && mutate git pull && cd - >/dev/null || log "Warning: node-build update failed"
     fi
   fi
 
   if command_exists rvm; then
     log "Updating rvm"
-    rvm get stable || log "Warning: rvm update failed"
-    rvm cleanup all || log "Warning: rvm cleanup failed"
+    mutate rvm get stable || log "Warning: rvm update failed"
+    mutate rvm cleanup all || log "Warning: rvm cleanup failed"
   fi
 
   if ! _only_mode_active; then progress "Updating Ruby gems"; fi
@@ -2919,7 +2989,7 @@ update() {
 
     local gem_output
     local gem_exit_code=0
-    gem_output=$($gem_sudo gem update 2>&1) || gem_exit_code=$?
+    gem_output=$(mutate $gem_sudo gem update 2>&1) || gem_exit_code=$?
 
     if [[ $gem_exit_code -ne 0 ]]; then
       # Extract failed gem names and reasons
@@ -2933,7 +3003,7 @@ update() {
       fi
     fi
 
-    $gem_sudo gem cleanup || log "Warning: gem cleanup failed"
+    mutate $gem_sudo gem cleanup || log "Warning: gem cleanup failed"
   fi
 
 
@@ -2982,9 +3052,34 @@ update() {
   fi
 }
 
+# Setup commands (launchd agent, sudo rule, cron) change the system: in mock
+# mode they are only logged.
+_mock_setup_exit() {
+  if [[ -n "${MOCK_MODE:-}" ]]; then
+    _mock_log "Would run: htotheizzo.sh $1"
+    exit 0
+  fi
+}
+
 main() {
+  # --mock/--dry-run applies whatever its position: `--uninstall-launchd --mock`
+  # must not run the setup command before the mock flag is parsed.
+  local arg
+  for arg in "$@"; do
+    case "$arg" in
+      --mock|--dry-run) export MOCK_MODE=1 ;;
+    esac
+  done
+  # Mock mode writes no log file, not even one named by an inherited LOG_FILE
+  if [[ -n "${MOCK_MODE:-}" ]]; then unset LOG_FILE; fi
+
   # Parse command line arguments
   while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --install-cron|--install-launchd|--uninstall-launchd|--install-sudoers|--uninstall-sudoers)
+        _mock_setup_exit "$1"
+        ;;
+    esac
     case "$1" in
       --mock|--dry-run)
         export MOCK_MODE=1
