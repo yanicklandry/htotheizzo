@@ -2013,9 +2013,12 @@ test_gui_install_manifest() {
 
     local pkg=gui/package.json lock=gui/package-lock.json fails=""
     local want got
+    # What npm ci compares: the lock file keeps a copy of these
+    local fields='{dependencies, devDependencies, optionalDependencies, engines}'
+    want=$(jq -cS "$fields" "$pkg")
+    got=$(jq -cS ".packages[\"\"] | $fields" "$lock")
+    [[ "$got" == "$want" ]] || fails+=" lock-root[$got!=$want]"
     want=$(jq -r '.devDependencies.electron' "$pkg")
-    got=$(jq -r '.packages[""].devDependencies.electron' "$lock")
-    [[ "$got" == "$want" ]] || fails+=" lock-range[$got!=$want]"
     got=$(jq -r '.packages["node_modules/electron"].version' "$lock")
     [[ "${got%%.*}" == "$(sed 's/^[^0-9]*//; s/\..*//' <<< "$want")" ]] || fails+=" lock-electron[$got for $want]"
     # npm 12 blocks the postinstall that downloads the binary unless this
@@ -2026,6 +2029,9 @@ test_gui_install_manifest() {
     local yauzl
     yauzl=$(jq -r '.packages | to_entries[] | select(.key | endswith("node_modules/yauzl")) | .value.version' "$lock")
     local v
+    [[ -n "$yauzl" ]] || fails+=" no-yauzl-in-lock"
+    v=$(jq -r '.overrides["extract-zip"].yauzl // "none"' "$pkg")
+    [[ "$v" =~ ^\^[3-9]\. ]] || fails+=" override[$v]"
     for v in $yauzl; do
         [[ "${v%%.*}" -ge 3 ]] || fails+=" yauzl[$v]"
     done
@@ -2112,10 +2118,37 @@ test_gui_app_name() {
     fi
 }
 
+test_gui_broken_install() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "GUI launcher reinstalls when the Electron binary is missing"
+
+    local fails="" out
+
+    make_gui_fixture
+    : > "$HTZ_STUB_MUTATIONS"
+    out=$(run_gui_fixture) || fails+=" exit=$?"
+    grep -q '^npm ' "$HTZ_STUB_MUTATIONS" && fails+=" healthy-tree-reinstalled"
+
+    # What a failed unzip leaves behind: the package, no path.txt
+    rm "$GUI_FIX/gui/node_modules/electron/path.txt"
+    : > "$HTZ_STUB_MUTATIONS"
+    out=$(run_gui_fixture) || fails+=" exit2=$?"
+    [[ "$(grep '^npm ' "$HTZ_STUB_MUTATIONS" | head -1)" == "npm ci" ]] \
+        || fails+=" not-reinstalled[$(tr '\n' '|' < "$HTZ_STUB_MUTATIONS")]"
+    : > "$HTZ_STUB_MUTATIONS"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Only a tree without the binary is reinstalled"
+    else
+        log_fail "GUI broken install:$fails"
+    fi
+}
+
 run_gui_tests() {
     log_section "GUI Install and Launcher"
     test_gui_install_manifest
     test_gui_app_name
+    test_gui_broken_install
 }
 
 print_summary() {

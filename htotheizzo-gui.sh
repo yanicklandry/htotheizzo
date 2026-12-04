@@ -31,6 +31,11 @@ cd "$GUI_DIR"
 if [ ! -d "node_modules" ]; then
     log "Installing GUI dependencies..."
     npm install
+elif [ -d "node_modules/electron" ] && [ ! -f "node_modules/electron/path.txt" ] &&
+    [ -z "${ELECTRON_OVERRIDE_DIST_PATH:-}" ]; then
+    # An install without the Electron binary stays that way: start over.
+    log "Electron binary is missing: reinstalling GUI dependencies..."
+    npm ci
 fi
 
 # Check if Electron is installed locally
@@ -58,8 +63,7 @@ if [[ "$OSTYPE" == darwin* ]] && [ -z "${ELECTRON_OVERRIDE_DIST_PATH:-}" ] &&
         # Electron's ad-hoc signature does not cover that file.
         PLIST="${ELECTRON_BIN%/MacOS/*}/Info.plist"
         for key in CFBundleName CFBundleDisplayName; do
-            if [ -f "$PLIST" ] &&
-                [ "$(plutil -extract "$key" raw "$PLIST" 2>/dev/null)" != "htotheizzo" ]; then
+            if [ "$(plutil -extract "$key" raw "$PLIST" 2>/dev/null)" != "htotheizzo" ]; then
                 plutil -replace "$key" -string htotheizzo "$PLIST" ||
                     log "Warning: could not set the app name in $PLIST"
             fi
