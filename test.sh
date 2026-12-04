@@ -176,6 +176,9 @@ assert_safe_env() {
     fi
     [[ "$HOME" == "$TEST_DIR/"* ]] || why+=" HOME=$HOME"
     [[ -n "${REAL_HOME:-}" && "$HOME" != "$REAL_HOME" && "$HOME" != "$REAL_HOME/"* ]] || why+=" HOME-is-real"
+    # An empty entry means "current directory" (the real repo); bash drops a
+    # trailing one when splitting, so check for it here.
+    [[ "$PATH" == :* || "$PATH" == *: || "$PATH" == *::* ]] && why+=" PATH-empty-entry"
     local IFS=:
     for p in $PATH; do
         [[ "$p" == "$TEST_DIR/"* ]] || why+=" PATH-entry=$p"
@@ -1097,6 +1100,8 @@ test_safe_env_refuses() {
     local fails="" out rc
     out=$(PATH="$PATH:/usr/bin:/bin" htz --help 2>&1) && rc=0 || rc=$?
     [[ $rc -eq 2 && "$out" == *"refusing"*"PATH-entry=/usr/bin"* ]] || fails+=" system-path($rc)"
+    out=$(PATH="$PATH:" htz --help 2>&1) && rc=0 || rc=$?
+    [[ $rc -eq 2 && "$out" == *"PATH-empty-entry"* ]] || fails+=" empty-path-entry($rc)"
     out=$(HOME="$REAL_HOME" htz --help 2>&1) && rc=0 || rc=$?
     [[ $rc -eq 2 && "$out" == *"refusing"*"HOME"* ]] || fails+=" real-home($rc)"
     local brew_link="$TEST_DIR/stubs/brew"
@@ -1212,6 +1217,10 @@ make_containment_fixture() {
 containment_snapshot() {
     # .git internals left out: git status may refresh an index
     find "$HOME" "$TEST_DIR/contain" "$TMPDIR" -name .git -prune -o -exec stat -f '%N %z %m %p' {} + | sort
+    # The script runs from the repo (main cd's to its own dir): a relative-path
+    # mutation would land in the checkout. .git, node_modules and nested
+    # worktrees left out (git status may refresh an index; size).
+    find "$PWD" \( -name .git -o -name node_modules -o -name .claude \) -prune -o -exec stat -f '%N %z %m %p' {} + | sort
     # The one fixed path outside HOME the script writes (outside mock mode)
     stat -f '%N %z %m' /tmp/htotheizzo_last_snapshot.txt 2>/dev/null || echo "no /tmp snapshot marker"
 }
