@@ -46,7 +46,7 @@ Two independent layers that share no runtime coupling:
 ## Development Environment
 
 ### Required Tools
-- Bash 5+ (macOS ships Bash 3 — test with `/usr/local/bin/bash` or `brew install bash`)
+- Bash 3.2: the scripts run under macOS's bundled `/bin/bash`, so no associative arrays, `${var,,}` or `mapfile`. A newer Bash is not required.
 - Node.js 18+ and npm (for GUI development)
 - Electron (installed via `npm install` in `gui/`)
 

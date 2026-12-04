@@ -16,6 +16,7 @@ NC='\033[0m'
 TESTS_RUN=0
 TESTS_PASSED=0
 TESTS_FAILED=0
+TESTS_SKIPPED=0
 
 # Test directory
 TEST_DIR=""
@@ -274,6 +275,12 @@ log_pass() {
 log_fail() {
     echo -e "${RED}[FAIL]${NC} $*"
     TESTS_FAILED=$((TESTS_FAILED + 1))
+}
+
+# A test that could not run: neither a pass nor a failure, and counted
+log_skip() {
+    echo -e "${YELLOW}[SKIP]${NC} $*"
+    TESTS_SKIPPED=$((TESTS_SKIPPED + 1))
 }
 
 setup() {
@@ -545,7 +552,7 @@ test_timeout_functionality() {
     log_test "Timeout mechanism works"
 
     if ! command -v gtimeout >/dev/null 2>&1 && ! command -v timeout >/dev/null 2>&1; then
-        log "Skipping timeout test (no timeout command available)"
+        log_skip "Timeout mechanism: no timeout command available"
         return
     fi
 
@@ -566,6 +573,45 @@ test_timeout_functionality() {
         log_pass "Timeout killed process after ${duration}s"
     else
         log_fail "Timeout took ${duration}s (expected ~2s)"
+    fi
+}
+
+test_timeout_skip_visible() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "A skipped test shows in the summary, not as a silent pass"
+
+    local out plain fails="" bin="$TEST_DIR/timeout-bin"
+    # In a subshell: the counters below are its own
+    out=$(
+        TESTS_RUN=0 TESTS_PASSED=0 TESTS_FAILED=0 TESTS_SKIPPED=0
+        PATH="$TEST_DIR/stubs:$TEST_DIR/safebin"
+        test_timeout_functionality
+        print_summary
+    ) || fails+=" exit=$?"
+    plain=$(strip_ansi <<< "$out")
+    [[ "$plain" == *"[SKIP] Timeout mechanism: no timeout command available"* ]] || fails+=" no-skip-line"
+    [[ "$plain" == *"Tests Skipped: 1"* ]] || fails+=" no-skip-count"
+    [[ "$plain" == *"Tests Passed: 0"* && "$plain" == *"Tests Failed: 0"* ]] || fails+=" counted-as-pass-or-fail"
+    [[ "$plain" == *"All tests passed! (1 skipped)"* ]] || fails+=" verdict-hides-skip"
+
+    # With a timeout command the test runs and nothing is skipped
+    mkdir -p "$bin"
+    printf '#!/bin/bash\nexit 124\n' > "$bin/timeout"
+    chmod +x "$bin/timeout"
+    out=$(
+        TESTS_RUN=0 TESTS_PASSED=0 TESTS_FAILED=0 TESTS_SKIPPED=0
+        PATH="$bin:$TEST_DIR/stubs:$TEST_DIR/safebin"
+        test_timeout_functionality
+        print_summary
+    ) || fails+=" exit2=$?"
+    plain=$(strip_ansi <<< "$out")
+    [[ "$plain" == *"Tests Passed: 1"* && "$plain" == *"Tests Skipped: 0"* ]] || fails+=" not-run-with-timeout"
+    rm -rf "$bin"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Skip counted and named; a run with a timeout command passes"
+    else
+        log_fail "Visible skip:$fails"
     fi
 }
 
@@ -712,6 +758,39 @@ test_dry_run_flag() {
         log_pass "Mock mode flag works"
     else
         log_fail "Mock mode flag not working"
+    fi
+}
+
+test_gsd_only_mode() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "GSD update respects only_ mode and skip_gsd"
+
+    local home; home=$(mktemp -d "$TMPDIR/gsd.XXXXXX")
+    mkdir -p "$home/.claude"
+    : > "$home/.claude/gsd-file-manifest.json"
+    local ran="[MOCK] Would run: claude --dangerously-skip-permissions --print /gsd-update"
+    local out fails=""
+
+    out=$(HOME="$home" MOCK_MODE=1 skip_file_logging=1 only_brew=1 htz 2>&1) || fails+=" exit1=$?"
+    [[ "$out" == *"/gsd-update"* ]] && fails+=" ran-under-only_brew"
+    out=$(HOME="$home" MOCK_MODE=1 skip_file_logging=1 only_claude=1 htz 2>&1) || fails+=" exit2=$?"
+    [[ "$out" == *"/gsd-update"* ]] && fails+=" ran-under-only_claude"
+    out=$(HOME="$home" MOCK_MODE=1 skip_file_logging=1 only_gsd=1 htz 2>&1) || fails+=" exit3=$?"
+    [[ "$out" == *"$ran"* ]] || fails+=" not-run-under-only_gsd"
+    # shellcheck disable=SC2119  # no extra args for htotheizzo.sh
+    out=$(HOME="$home" run_htotheizzo_fast 2>&1) || fails+=" exit4=$?"
+    [[ "$out" == *"$ran"* ]] || fails+=" not-run-in-full-run"
+    # shellcheck disable=SC2119
+    out=$(HOME="$home" skip_gsd=1 run_htotheizzo_fast 2>&1) || fails+=" exit5=$?"
+    [[ "$out" == *"/gsd-update"* ]] && fails+=" ran-with-skip_gsd"
+    [[ "$out" == *"Skipped gsd"* ]] || fails+=" no-skip-log"
+
+    rm -rf "$home"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "GSD runs in full and only_gsd runs, not in other only_ runs or with skip_gsd"
+    else
+        log_fail "GSD gate:$fails"
     fi
 }
 
@@ -1086,6 +1165,88 @@ test_sparkle_regression() {
         log_pass "Fast-path (with skip_sparkle=1) completes successfully"
     else
         log_fail "Fast-path regression: htotheizzo.sh exited non-zero"
+    fi
+}
+
+# A brew that behaves like the real one for the two cask probes:
+#   STUB_CASKS       cask names "brew list --cask" prints (empty: no casks)
+#   STUB_INFO        JSON "brew info --cask --json=v2 <names>" prints
+#   STUB_CATALOG     what it prints with no names (real brew: every cask)
+#   STUB_LIST_FAILS  "brew list --cask" exits 1
+#   STUB_INFO_FAILS  "brew info" prints an Error line and exits 1
+make_cask_brew_stub() {  # bin_dir
+    mkdir -p "$1"
+    cat > "$1/brew" <<'STUB'
+#!/bin/bash
+case "$*" in
+  "list --cask"*)
+    [[ -n "${STUB_LIST_FAILS:-}" ]] && exit 1
+    for c in ${STUB_CASKS:-}; do echo "$c"; done ;;
+  "info --cask --json=v2")
+    [[ -n "${STUB_CATALOG:-}" ]] && printf '%s\n' "$STUB_CATALOG" ;;
+  "info --cask --json=v2 "*)
+    if [[ -n "${STUB_INFO_FAILS:-}" ]]; then
+      echo "Error: Cask 'gone' is unavailable" >&2
+      exit 1
+    fi
+    printf '%s\n' "${STUB_INFO:-}" ;;
+esac
+exit 0
+STUB
+    chmod +x "$1/brew"
+}
+
+test_sparkle_cask_probe() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "Sparkle survives zero casks, casks without apps and a failing brew"
+
+    local fixture_dir; fixture_dir=$(mktemp -d "$TMPDIR/fixture.XXXXXX")
+    make_sparkle_fixture "$fixture_dir" "CaskApp"
+    make_cask_brew_stub "$fixture_dir/bin"
+    local target="{\"target\": \"$fixture_dir/Applications/CaskApp.app\"}"
+    local updated="[MOCK] Would update Sparkle app: CaskApp"
+    local fails="" label out rc
+
+    # Each case is a label followed by the stub settings
+    local -a settings
+    for label in no-casks no-casks-catalog font-casks info-fails list-fails cask-app; do
+        case "$label" in
+            no-casks)         settings=(STUB_CASKS=) ;;
+            no-casks-catalog) settings=(STUB_CASKS= "STUB_CATALOG=$target") ;;
+            font-casks)       settings=(STUB_CASKS=font-x 'STUB_INFO={"font": ["x.ttf"]}') ;;
+            info-fails)       settings=(STUB_CASKS=gone STUB_INFO_FAILS=1) ;;
+            list-fails)       settings=(STUB_LIST_FAILS=1 "STUB_CATALOG=$target") ;;
+            cask-app)         settings=("STUB_CASKS=caskapp other" "STUB_INFO=$target") ;;
+        esac
+        out=$(
+            export "${settings[@]}"
+            PATH="$fixture_dir/bin:$PATH" ANTARES_DIR="$fixture_dir/antares" \
+                SPARKLE_APP_DIRS="$fixture_dir/Applications" \
+                HOME="$fixture_dir/home" MOCK_MODE=1 skip_file_logging=1 \
+                only_sparkle=1 only_brew=1 htz 2>&1
+        ) && rc=0 || rc=$?
+
+        [[ $rc -eq 0 ]] || fails+=" $label:exit=$rc"
+        [[ "$out" == *"Updates completed"* || "$out" == *"All updates completed"* ]] || fails+=" $label:no-summary"
+        if [[ "$label" == cask-app ]]; then
+            [[ "$out" == *"already kept current by Homebrew cask: CaskApp"* ]] || fails+=" $label:not-skipped"
+            [[ "$out" == *"$updated"* ]] && fails+=" $label:updated-twice"
+        else
+            [[ "$out" == *"$updated"* ]] || fails+=" $label:not-updated"
+        fi
+        case "$label" in
+            info-fails) [[ "$out" == *"  1. Warning: brew info failed"*"Cask 'gone' is unavailable"* ]] || fails+=" $label:no-warning" ;;
+            list-fails) [[ "$out" == *"  1. Warning: brew list --cask failed"* ]] || fails+=" $label:no-warning" ;;
+            *) [[ "$out" == *"Warning: brew "* ]] && fails+=" $label:warned" ;;
+        esac
+    done
+
+    rm -rf "$fixture_dir"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Run goes on in every case; only a real cask app is skipped; brew failures warn"
+    else
+        log_fail "Sparkle cask probe:$fails"
     fi
 }
 
@@ -1996,11 +2157,50 @@ test_tm_clean_doctor() {
     fi
 }
 
+test_tm_old_backup_warns() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "Time Machine backup older than 7 days reaches summary and notification"
+
+    make_tm_fixture
+    cp time-machine/doctor.sh "$TM_DIR/time-machine/"
+    local vol="$TM_DIR/Backup" out fails="" day7 day8 day30
+    day7=$(date -v-7d +%Y-%m-%d)
+    day8=$(date -v-8d +%Y-%m-%d)
+    day30=$(date -v-30d +%Y-%m-%d)
+
+    mkdir -p "$vol/Backups.backupdb/mac/$day8-000000"
+    out=$(TM_BACKUP_VOLUME="$vol" STUB_TM_DEST="Mount Point   : $vol\n" run_tm_fixture) || fails+=" exit=$?"
+    local expected="  1. Warning: Time Machine: 1 issue(s) (Last backup was 8 days ago ($day8). Connect your drive more often.)"
+    [[ "$(tm_summary_entries "$out")" == "$expected" ]] || fails+=" old[$(tm_summary_entries "$out")]"
+    grep -q 'Updates completed with 1 warning(s)' "$HTZ_STUB_LOG" || fails+=" notification"
+
+    # Exactly 7 days is not older than 7 days
+    rm -rf "$vol/Backups.backupdb/mac"
+    mkdir -p "$vol/Backups.backupdb/mac/$day7-235959"
+    out=$(TM_BACKUP_VOLUME="$vol" STUB_TM_DEST="Mount Point   : $vol\n" run_tm_fixture) || fails+=" exit2=$?"
+    assert_tm_clean seven-days "$out"
+
+    # The newest backup counts, not the folder that sorts last
+    mkdir -p "$vol/Backups.backupdb/old-mac/$day30-000000"
+    out=$(TM_BACKUP_VOLUME="$vol" STUB_TM_DEST="Mount Point   : $vol\n" run_tm_fixture) || fails+=" exit3=$?"
+    [[ "$(strip_ansi <<< "$out")" == *"[pass] Last backup: $day7"* ]] || fails+=" newest-not-picked"
+    assert_tm_clean two-folders "$out"
+
+    [[ -s "$TM_DIR/unexpected" ]] && fails+=" other-tools-ran($(tr '\n' '|' < "$TM_DIR/unexpected"))"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "8 days old warns once; 7 days and an older second folder stay silent"
+    else
+        log_fail "Time Machine old backup:$fails"
+    fi
+}
+
 run_time_machine_tests() {
     log_section "Time Machine doctor summary"
     test_tm_issues_reach_summary
     test_tm_drive_missing_is_info
     test_tm_clean_doctor
+    test_tm_old_backup_warns
 }
 
 print_summary() {
@@ -2016,15 +2216,19 @@ print_summary() {
         echo "Tests Failed: $TESTS_FAILED"
     fi
 
+    echo "Tests Skipped: $TESTS_SKIPPED"
+
     local pass_rate=0
-    if [[ $TESTS_RUN -gt 0 ]]; then
-        pass_rate=$((TESTS_PASSED * 100 / TESTS_RUN))
+    if (( TESTS_RUN - TESTS_SKIPPED > 0 )); then
+        pass_rate=$((TESTS_PASSED * 100 / (TESTS_RUN - TESTS_SKIPPED)))
     fi
     echo "Pass Rate:    ${pass_rate}%"
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
     if [[ $TESTS_FAILED -eq 0 ]]; then
-        echo -e "${GREEN}✓ All tests passed!${NC}"
+        local skipped=""
+        (( TESTS_SKIPPED > 0 )) && skipped=" ($TESTS_SKIPPED skipped)"
+        echo -e "${GREEN}✓ All tests passed!${NC}${skipped}"
         return 0
     else
         echo -e "${RED}✗ $TESTS_FAILED test(s) failed${NC}"
@@ -2062,6 +2266,7 @@ main() {
     test_skip_flags
     test_help_flag
     test_dry_run_flag
+    test_gsd_only_mode
 
     log_section "Mock Mode & Health Checks"
     test_mock_mode
@@ -2073,6 +2278,7 @@ main() {
     test_cache_deletion
     test_cache_performance
     test_timeout_functionality
+    test_timeout_skip_visible
     test_empty_directory
     test_permissions
     test_run_cleanup_outcomes
@@ -2090,6 +2296,7 @@ main() {
     test_sparkle_no_apps_found
     test_sparkle_failure_tolerance
     test_sparkle_regression
+    test_sparkle_cask_probe
 
     run_unattended_sudo_tests
     run_time_machine_tests

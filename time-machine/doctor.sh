@@ -8,7 +8,7 @@ set -uo pipefail
 
 BACKUP_VOLUME="${TM_BACKUP_VOLUME:-/Volumes/Backup}"  # override is for tests
 WARN_FREE_GB=50      # warn if Backup volume has less than this free
-WARN_DAYS_SINCE=7    # warn if last backup is older than this many days
+WARN_DAYS_SINCE=7    # [fail] if last backup is older than this many days
 
 # ── colours ──────────────────────────────────────────────────────────────────
 RED='\033[0;31m'; GREEN='\033[0;32m'; YELLOW='\033[1;33m'
@@ -85,8 +85,10 @@ fi
 echo -e "\n${BOLD}Last backup${NC}"
 LATEST=""
 if [[ -d "$BACKUP_VOLUME/Backups.backupdb" ]]; then
+    # Newest by snapshot name: sorting whole paths would pick the machine
+    # folder that sorts last, even when its backups are the old ones
     LATEST=$(find "$BACKUP_VOLUME/Backups.backupdb" -maxdepth 2 -type d -name '????-??-??-??????' \
-        ! -name '*.inProgress' 2>/dev/null | sort | tail -1)
+        ! -name '*.inProgress' 2>/dev/null | awk -F/ '{print $NF "/" $0}' | sort | tail -1 | cut -d/ -f2-)
 fi
 
 if [[ ! -d "$BACKUP_VOLUME" ]]; then
@@ -101,10 +103,12 @@ else
     SNAP=$(basename "$LATEST")
     SNAP_DATE="${SNAP:0:4}-${SNAP:5:2}-${SNAP:8:2}"
     TODAY=$(date +%Y-%m-%d)
-    DAYS=$(( ( $(date -jf "%Y-%m-%d" "$TODAY" +%s) - $(date -jf "%Y-%m-%d" "$SNAP_DATE" +%s) ) / 86400 ))
+    # Noon UTC on both sides gives whole days. Without a time, date fills in
+    # the current one, and a second ticking between the two calls loses a day.
+    DAYS=$(( ( $(date -ujf "%Y-%m-%d %H:%M:%S" "$TODAY 12:00:00" +%s) - $(date -ujf "%Y-%m-%d %H:%M:%S" "$SNAP_DATE 12:00:00" +%s) ) / 86400 ))
 
     if (( DAYS > WARN_DAYS_SINCE )); then
-        warn "Last backup was $DAYS days ago ($SNAP_DATE). Connect your drive more often."
+        fail "Last backup was $DAYS days ago ($SNAP_DATE). Connect your drive more often."
     else
         pass "Last backup: $SNAP_DATE ($DAYS days ago)"
     fi
