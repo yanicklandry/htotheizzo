@@ -41,6 +41,27 @@ fi
 
 # Launch the GUI
 log "Starting htotheizzo GUI..."
+
+# macOS: replace this process with the Electron binary itself (issue #9).
+# htotheizzo.app execs this script, so keeping one PID through the whole chain
+# makes the Dock show a single htotheizzo icon. Going through npm would start
+# Electron as a child process, which gets a second icon of its own.
+# Do not set LSUIElement in the app bundle: it would hide that single icon.
+# Keep the arguments in sync with the "start" and "dev" scripts in package.json.
+# ELECTRON_OVERRIDE_DIST_PATH is resolved by npm's electron wrapper, so use that.
+if [[ "$OSTYPE" == darwin* ]] && [ -z "${ELECTRON_OVERRIDE_DIST_PATH:-}" ] &&
+    [ -f node_modules/electron/path.txt ]; then
+    ELECTRON_BIN="$GUI_DIR/node_modules/electron/dist/$(< node_modules/electron/path.txt)"
+    if [ -f "$ELECTRON_BIN" ] && [ -x "$ELECTRON_BIN" ]; then
+        if [ "${1:-}" = "--dev" ]; then
+            exec "$ELECTRON_BIN" . --dev
+        else
+            exec "$ELECTRON_BIN" .
+        fi
+    fi
+fi
+
+# Other platforms, or no local Electron binary: let npm resolve it.
 if [ "${1:-}" = "--dev" ]; then
     npm run dev
 else
