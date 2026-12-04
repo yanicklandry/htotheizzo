@@ -2062,17 +2062,16 @@ run_time_machine_doctor() {
 
   # Only [fail] lines are real problems and reach the summary, as one entry;
   # [warn] and [info] stay in the log.
-  local plain
-  # shellcheck disable=SC2001  # strips ANSI colors; needs a real regex
-  # LC_ALL=C: an invalid byte must not make sed fail and abort the run
-  plain=$(LC_ALL=C sed $'s/\033\\[[0-9;]*m//g' <<< "$output")
-  local count=0 details="" re_fail='^[[:space:]]*\[fail\][[:space:]]*(.*)$'
+  # sed strips the colors and picks the [fail] messages. LC_ALL=C: an invalid
+  # byte must neither abort the run nor hide its line.
+  local failures count=0 details=""
+  failures=$(LC_ALL=C sed -n -e $'s/\033\\[[0-9;]*m//g' \
+    -e 's/^[[:space:]]*\[fail\][[:space:]]*//p' <<< "$output")
   while IFS= read -r line; do
-    if [[ "$line" =~ $re_fail ]]; then
-      count=$((count + 1))
-      details+="${details:+; }${BASH_REMATCH[1]}"
-    fi
-  done <<< "$plain"
+    [[ -n "$line" ]] || continue
+    count=$((count + 1))
+    details+="${details:+; }$line"
+  done <<< "$failures"
 
   if (( count > 0 )); then
     log "Warning: Time Machine: $count issue(s) ($details)"

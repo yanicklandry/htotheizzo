@@ -1302,7 +1302,17 @@ case "${1:-}" in
 esac
 exit 0
 STUB
-    chmod +x "$STUB_BIN/tmutil"
+    # Guards: nothing but the Time Machine section may run. Any call to a tool
+    # that could change this Mac is recorded and fails the test.
+    TM_UNEXPECTED="$TM_DIR/unexpected"
+    export TM_UNEXPECTED
+    : > "$TM_UNEXPECTED"
+    local tool
+    # shellcheck disable=SC2016  # $* and the variable belong to the stub
+    for tool in brew npm pnpm yarn bun docker pip pip3 gem code claude git open xcode-select mas; do
+        printf '#!/bin/bash\necho "%s $*" >> "$TM_UNEXPECTED"\nexit 0\n' "$tool" > "$STUB_BIN/$tool"
+        chmod +x "$STUB_BIN/$tool"
+    done
 }
 
 # Stub doctor: prints the given "tag message" lines, colored like the real
@@ -1319,9 +1329,11 @@ write_stub_doctor() {
     } > "$TM_DIR/time-machine/doctor.sh"
 }
 
-# Run only the Time Machine section of the fixture copy, in mock mode
+# Run only the Time Machine section of the fixture copy, in mock mode. The
+# system-only PATH keeps Homebrew, nvm and friends out of reach even if the
+# only_ gating ever failed.
 run_tm_fixture() {
-    PATH="$STUB_BIN:$PATH" HOME="$TEST_DIR/home" MOCK_MODE=1 SKIP_SUDO=1 \
+    PATH="$STUB_BIN:/usr/bin:/bin:/usr/sbin:/sbin" HOME="$TEST_DIR/home" MOCK_MODE=1 SKIP_SUDO=1 \
         skip_file_logging=1 only_time_machine=1 "$TM_DIR/htotheizzo.sh" 2>&1
 }
 
@@ -1351,15 +1363,16 @@ test_tm_issues_reach_summary() {
         "warn Only 3G free" "fail No completed backup"
     # A stray tool message and an invalid byte: no extra entry, no aborted run
     sed -i '' '1a\
-echo "Warning: stray tool message"; printf "bad byte \\377\\n"
+echo "Warning: stray tool message"; printf "bad byte \\377\\n  [fail] odd \\377 name\\n"
 ' "$TM_DIR/time-machine/doctor.sh"
     local out plain rc fails=""
     out=$(LC_ALL=en_US.UTF-8 run_tm_fixture) && rc=0 || rc=$?
     plain=$(LC_ALL=C strip_ansi <<< "$out")
 
     [[ $rc -eq 0 ]] || fails+=" exit=$rc"
-    local expected="  1. Warning: Time Machine: 2 issue(s) (Destination is local snapshot; No completed backup)"
-    [[ "$(tm_summary_entries "$out")" == "$expected" ]] || fails+=" summary[$(tm_summary_entries "$out")]"
+    local expected="  1. Warning: Time Machine: 3 issue(s) (odd ? name; Destination is local snapshot; No completed backup)"
+    local got; got=$(tm_summary_entries "$out" | LC_ALL=C tr '\377' '?')
+    [[ "$got" == "$expected" ]] || fails+=" summary[$got]"
     grep -q 'Updates completed with 1 warning(s)' "$STUB_CALLS" || fails+=" notification"
     local line
     for line in "Warning: stray tool message" "[info] Backup volume not found" "[fail] Destination is local snapshot" "[warn] Only 3G free" "[fail] No completed backup"; do
@@ -1372,8 +1385,10 @@ echo "Warning: stray tool message"; printf "bad byte \\377\\n"
     out=$(run_tm_fixture) || true
     [[ "$(tm_summary_entries "$out")" == "  1. Warning: Time Machine doctor failed (exit 3)" ]] || fails+=" crash[$(tm_summary_entries "$out")]"
 
+    [[ -s "$TM_UNEXPECTED" ]] && fails+=" other-tools-ran($(tr '\n' '|' < "$TM_UNEXPECTED"))"
+
     if [[ -z "$fails" ]]; then
-        log_pass "Two failures reported as one summary warning; a crashed doctor warns too"
+        log_pass "All failures reported as one summary warning; a crashed doctor warns too"
     else
         log_fail "Time Machine issues:$fails"
     fi
@@ -1387,7 +1402,7 @@ test_tm_drive_missing_is_info() {
     cp time-machine/doctor.sh "$TM_DIR/time-machine/"
     local out plain fails=""
     out=$(TM_BACKUP_VOLUME="$TM_DIR/unplugged" \
-          STUB_TM_DEST='Name          : Backup\nKind          : Local\n' run_tm_fixture) || fails+=" exit=$?"
+          STUB_TM_DEST='Name          : unplugged\nKind          : Local\n' run_tm_fixture) || fails+=" exit=$?"
     plain=$(strip_ansi <<< "$out")
     [[ "$plain" == *"[info] Backup volume not found at $TM_DIR/unplugged (drive not plugged in?)"* ]] || fails+=" no-info-line"
     [[ "$plain" == *"[fail]"* ]] && fails+=" fail-line"
@@ -1401,6 +1416,13 @@ test_tm_drive_missing_is_info() {
     local entries; entries=$(tm_summary_entries "$out")
     [[ "$entries" == "  1. Warning: Time Machine: 1 issue(s) (Destination is local 'Macintosh HD' snapshot"* ]] || fails+=" wrong-dest[$entries]"
 
+    # A differently named, unmounted destination is a wrong destination
+    : > "$STUB_CALLS"
+    out=$(TM_BACKUP_VOLUME="$TM_DIR/unplugged" \
+          STUB_TM_DEST='Name          : OldDisk\nKind          : Local\n' run_tm_fixture) || fails+=" exit5=$?"
+    entries=$(tm_summary_entries "$out")
+    [[ "$entries" == "  1. Warning: Time Machine: 1 issue(s) (Destination is 'OldDisk', not $TM_DIR/unplugged)" ]] || fails+=" unmounted-wrong[$entries]"
+
     # Drive away while another destination is mounted: still nothing to report
     : > "$STUB_CALLS"
     out=$(TM_BACKUP_VOLUME="$TM_DIR/unplugged" \
@@ -1413,6 +1435,8 @@ test_tm_drive_missing_is_info() {
           STUB_TM_DEST='tmutil: No destinations configured.\n' run_tm_fixture) || fails+=" exit4=$?"
     entries=$(tm_summary_entries "$out")
     [[ "$entries" == "  1. Warning: Time Machine: 1 issue(s) (No Time Machine destination configured."* ]] || fails+=" no-dest[$entries]"
+
+    [[ -s "$TM_UNEXPECTED" ]] && fails+=" other-tools-ran($(tr '\n' '|' < "$TM_UNEXPECTED"))"
 
     if [[ -z "$fails" ]]; then
         log_pass "Missing drive alone is silent; wrong destination still warns"
@@ -1453,12 +1477,32 @@ test_tm_clean_doctor() {
     local expected="  1. Warning: Time Machine: 2 issue(s) (Destination is '/Volumes/Other, $vol 1', not $vol; No completed backup found on $vol)"
     [[ "$(tm_summary_entries "$out")" == "$expected" ]] || fails+=" broken[$(tm_summary_entries "$out")]"
 
+    # Standalone, the real doctor exits 1 on a failure and 0 when clean
+    local rc=0
+    PATH="$STUB_BIN:$PATH" HOME="$TEST_DIR/home" TM_BACKUP_VOLUME="$vol" \
+        STUB_TM_DEST='Mount Point   : /Volumes/Other\n' bash time-machine/doctor.sh > /dev/null 2>&1 || rc=$?
+    [[ $rc -eq 1 ]] || fails+=" standalone-fail-exit=$rc"
+    rc=0
+    PATH="$STUB_BIN:$PATH" HOME="$TEST_DIR/home" TM_BACKUP_VOLUME="$TM_DIR/unplugged" \
+        STUB_TM_DEST='Name          : unplugged\n' bash time-machine/doctor.sh > /dev/null 2>&1 || rc=$?
+    [[ $rc -eq 0 ]] || fails+=" standalone-clean-exit=$rc"
+
+    # Backups.backupdb that can't be read (no Full Disk Access): no warning
+    : > "$STUB_CALLS"
+    mkdir -p "$vol/Backups.backupdb"
+    chmod 000 "$vol/Backups.backupdb"
+    out=$(TM_BACKUP_VOLUME="$vol" STUB_TM_DEST="Mount Point   : $vol\n" run_tm_fixture) || fails+=" exit6=$?"
+    chmod 755 "$vol/Backups.backupdb"
+    assert_tm_clean unreadable "$out"
+
     # No Backups.backupdb (APFS layout): can't tell, so no summary warning
     : > "$STUB_CALLS"
     rm -rf "$vol/Backups.backupdb"
     out=$(TM_BACKUP_VOLUME="$vol" STUB_TM_DEST="Mount Point   : $vol\n" run_tm_fixture) || fails+=" exit5=$?"
     [[ "$(strip_ansi <<< "$out")" == *"[warn] Could not check the last backup"* ]] || fails+=" no-unverified-line"
     assert_tm_clean no-backupdb "$out"
+
+    [[ -s "$TM_UNEXPECTED" ]] && fails+=" other-tools-ran($(tr '\n' '|' < "$TM_UNEXPECTED"))"
 
     if [[ -z "$fails" ]]; then
         log_pass "Healthy and advisory runs stay silent; real drive problems warn once"

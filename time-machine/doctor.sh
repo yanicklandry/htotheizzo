@@ -60,11 +60,15 @@ TM_NAMES=$(awk -F': ' '/^Name/ {print $2}' <<< "$TM_INFO")
 if grep -q "No destinations configured" <<< "$TM_INFO"; then
     fail "No Time Machine destination configured. Run: sudo tmutil setdestination $BACKUP_VOLUME"
 elif [[ -z "$TM_DEST" ]]; then
-    TM_NAME=$(tmutil destinationinfo 2>/dev/null | grep "^Name" | head -1 | awk -F': ' '{print $2}' || true)
-    if [[ "$TM_NAME" == "Macintosh HD" ]]; then
+    # Nothing mounted: only a destination named like the backup volume is fine
+    if grep -qxF "${BACKUP_VOLUME##*/}" <<< "$TM_NAMES"; then
+        info "Destination: ${BACKUP_VOLUME##*/}"
+    elif grep -qxF "Macintosh HD" <<< "$TM_NAMES"; then
         fail "Destination is local 'Macintosh HD' snapshot, not the external drive. Run: sudo tmutil setdestination $BACKUP_VOLUME"
+    elif [[ -n "$TM_NAMES" ]]; then
+        fail "Destination is '${TM_NAMES//$'\n'/, }', not $BACKUP_VOLUME"
     else
-        info "Destination: ${TM_NAME:-unknown}"
+        info "Destination: unknown"
     fi
 else
     # One line per mounted destination: any of them may be the backup volume
