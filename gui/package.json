@@ -1,5 +1,6 @@
 {
   "name": "htotheizzo-gui",
+  "productName": "htotheizzo",
   "version": "1.0.0",
   "description": "GUI for htotheizzo system update automation",
   "main": "main.js",
@@ -20,5 +21,13 @@
   },
   "devDependencies": {
     "electron": "^39.0.0"
+  },
+  "allowScripts": {
+    "electron@39.8.10": true
+  },
+  "overrides": {
+    "extract-zip": {
+      "yauzl": "^3.3.1"
+    }
   }
 }
