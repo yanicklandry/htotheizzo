@@ -1349,16 +1349,20 @@ test_tm_issues_reach_summary() {
     make_tm_fixture
     write_stub_doctor 1 "info Backup volume not found" "fail Destination is local snapshot" \
         "warn Only 3G free" "fail No completed backup"
+    # A stray tool message and an invalid byte: no extra entry, no aborted run
+    sed -i '' '1a\
+echo "Warning: stray tool message"; printf "bad byte \\377\\n"
+' "$TM_DIR/time-machine/doctor.sh"
     local out plain rc fails=""
-    out=$(run_tm_fixture) && rc=0 || rc=$?
-    plain=$(strip_ansi <<< "$out")
+    out=$(LC_ALL=en_US.UTF-8 run_tm_fixture) && rc=0 || rc=$?
+    plain=$(LC_ALL=C strip_ansi <<< "$out")
 
     [[ $rc -eq 0 ]] || fails+=" exit=$rc"
     local expected="  1. Warning: Time Machine: 2 issue(s) (Destination is local snapshot; No completed backup)"
     [[ "$(tm_summary_entries "$out")" == "$expected" ]] || fails+=" summary[$(tm_summary_entries "$out")]"
     grep -q 'Updates completed with 1 warning(s)' "$STUB_CALLS" || fails+=" notification"
     local line
-    for line in "[info] Backup volume not found" "[fail] Destination is local snapshot" "[warn] Only 3G free" "[fail] No completed backup"; do
+    for line in "Warning: stray tool message" "[info] Backup volume not found" "[fail] Destination is local snapshot" "[warn] Only 3G free" "[fail] No completed backup"; do
         [[ "$plain" == *"$line"* ]] || fails+=" not-logged[$line]"
     done
 
@@ -1397,6 +1401,19 @@ test_tm_drive_missing_is_info() {
     local entries; entries=$(tm_summary_entries "$out")
     [[ "$entries" == "  1. Warning: Time Machine: 1 issue(s) (Destination is local 'Macintosh HD' snapshot"* ]] || fails+=" wrong-dest[$entries]"
 
+    # Drive away while another destination is mounted: still nothing to report
+    : > "$STUB_CALLS"
+    out=$(TM_BACKUP_VOLUME="$TM_DIR/unplugged" \
+          STUB_TM_DEST='Name          : NAS\nMount Point   : /Volumes/NAS\nName          : unplugged\n' run_tm_fixture) || fails+=" exit3=$?"
+    assert_tm_clean other-destination "$out"
+
+    # No destination at all warns even with the drive away
+    : > "$STUB_CALLS"
+    out=$(TM_BACKUP_VOLUME="$TM_DIR/unplugged" \
+          STUB_TM_DEST='tmutil: No destinations configured.\n' run_tm_fixture) || fails+=" exit4=$?"
+    entries=$(tm_summary_entries "$out")
+    [[ "$entries" == "  1. Warning: Time Machine: 1 issue(s) (No Time Machine destination configured."* ]] || fails+=" no-dest[$entries]"
+
     if [[ -z "$fails" ]]; then
         log_pass "Missing drive alone is silent; wrong destination still warns"
     else
@@ -1428,12 +1445,20 @@ test_tm_clean_doctor() {
     out=$(TM_BACKUP_VOLUME="$vol" STUB_TM_DEST="Mount Point   : /Volumes/Other\nMount Point   : $vol\n" run_tm_fixture) || fails+=" exit3=$?"
     assert_tm_clean two-destinations "$out"
 
-    # Drive present, destination elsewhere and no completed backup: both count
+    # Drive present, destinations elsewhere and no completed backup: both count,
+    # and every mounted destination is named on the one line
+    : > "$STUB_CALLS"
+    rm -rf "$vol/Backups.backupdb/mac"
+    out=$(TM_BACKUP_VOLUME="$vol" STUB_TM_DEST="Mount Point   : /Volumes/Other\nMount Point   : $vol 1\n" run_tm_fixture) || fails+=" exit4=$?"
+    local expected="  1. Warning: Time Machine: 2 issue(s) (Destination is '/Volumes/Other, $vol 1', not $vol; No completed backup found on $vol)"
+    [[ "$(tm_summary_entries "$out")" == "$expected" ]] || fails+=" broken[$(tm_summary_entries "$out")]"
+
+    # No Backups.backupdb (APFS layout): can't tell, so no summary warning
     : > "$STUB_CALLS"
     rm -rf "$vol/Backups.backupdb"
-    out=$(TM_BACKUP_VOLUME="$vol" STUB_TM_DEST='Mount Point   : /Volumes/Other\n' run_tm_fixture) || fails+=" exit4=$?"
-    local expected="  1. Warning: Time Machine: 2 issue(s) (Destination is '/Volumes/Other', not $vol; No completed backup found on $vol)"
-    [[ "$(tm_summary_entries "$out")" == "$expected" ]] || fails+=" broken[$(tm_summary_entries "$out")]"
+    out=$(TM_BACKUP_VOLUME="$vol" STUB_TM_DEST="Mount Point   : $vol\n" run_tm_fixture) || fails+=" exit5=$?"
+    [[ "$(strip_ansi <<< "$out")" == *"[warn] Could not check the last backup"* ]] || fails+=" no-unverified-line"
+    assert_tm_clean no-backupdb "$out"
 
     if [[ -z "$fails" ]]; then
         log_pass "Healthy and advisory runs stay silent; real drive problems warn once"

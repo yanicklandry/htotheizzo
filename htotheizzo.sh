@@ -2064,7 +2064,8 @@ run_time_machine_doctor() {
   # [warn] and [info] stay in the log.
   local plain
   # shellcheck disable=SC2001  # strips ANSI colors; needs a real regex
-  plain=$(sed $'s/\033\\[[0-9;]*m//g' <<< "$output")
+  # LC_ALL=C: an invalid byte must not make sed fail and abort the run
+  plain=$(LC_ALL=C sed $'s/\033\\[[0-9;]*m//g' <<< "$output")
   local count=0 details="" re_fail='^[[:space:]]*\[fail\][[:space:]]*(.*)$'
   while IFS= read -r line; do
     if [[ "$line" =~ $re_fail ]]; then
