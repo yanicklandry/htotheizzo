@@ -53,6 +53,17 @@ if [[ "$OSTYPE" == darwin* ]] && [ -z "${ELECTRON_OVERRIDE_DIST_PATH:-}" ] &&
     [ -f node_modules/electron/path.txt ]; then
     ELECTRON_BIN="$GUI_DIR/node_modules/electron/dist/$(< node_modules/electron/path.txt)"
     if [ -f "$ELECTRON_BIN" ] && [ -x "$ELECTRON_BIN" ]; then
+        # The menu bar takes the app name from the running bundle's Info.plist,
+        # not from productName in package.json. Every fresh install resets it.
+        # Electron's ad-hoc signature does not cover that file.
+        PLIST="${ELECTRON_BIN%/MacOS/*}/Info.plist"
+        for key in CFBundleName CFBundleDisplayName; do
+            if [ -f "$PLIST" ] &&
+                [ "$(plutil -extract "$key" raw "$PLIST" 2>/dev/null)" != "htotheizzo" ]; then
+                plutil -replace "$key" -string htotheizzo "$PLIST" ||
+                    log "Warning: could not set the app name in $PLIST"
+            fi
+        done
         if [ "${1:-}" = "--dev" ]; then
             exec "$ELECTRON_BIN" . --dev
         else

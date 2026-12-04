@@ -2003,6 +2003,121 @@ run_time_machine_tests() {
     test_tm_clean_doctor
 }
 
+# ============================================================================
+# GUI TESTS (install manifest and launcher; no network, no Electron)
+# ============================================================================
+
+test_gui_install_manifest() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "GUI lock file matches package.json and Electron can install"
+
+    local pkg=gui/package.json lock=gui/package-lock.json fails=""
+    local want got
+    want=$(jq -r '.devDependencies.electron' "$pkg")
+    got=$(jq -r '.packages[""].devDependencies.electron' "$lock")
+    [[ "$got" == "$want" ]] || fails+=" lock-range[$got!=$want]"
+    got=$(jq -r '.packages["node_modules/electron"].version' "$lock")
+    [[ "${got%%.*}" == "$(sed 's/^[^0-9]*//; s/\..*//' <<< "$want")" ]] || fails+=" lock-electron[$got for $want]"
+    # npm 12 blocks the postinstall that downloads the binary unless this
+    # exact version is approved
+    [[ "$(jq -r --arg k "electron@$got" '.allowScripts[$k]' "$pkg")" == true ]] || fails+=" not-approved[electron@$got]"
+    # yauzl 2 stops after the first zip entry on Node 26: the Electron install
+    # exits 0 with no binary
+    local yauzl
+    yauzl=$(jq -r '.packages | to_entries[] | select(.key | endswith("node_modules/yauzl")) | .value.version' "$lock")
+    local v
+    for v in $yauzl; do
+        [[ "${v%%.*}" -ge 3 ]] || fails+=" yauzl[$v]"
+    done
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Lock file in sync, Electron postinstall approved, zip reader works on Node 26"
+    else
+        log_fail "GUI install manifest:$fails"
+    fi
+}
+
+# A copy of the launcher next to a fake Electron.app. The fake binary records
+# its arguments and the app name macOS would read. plutil really runs, but only
+# on files inside the fixture.
+make_gui_fixture() {
+    GUI_FIX=$(mktemp -d "$TEST_DIR/gui.XXXXXX")
+    local app="$GUI_FIX/gui/node_modules/electron/dist/Electron.app/Contents"
+    mkdir -p "$app/MacOS" "$GUI_FIX/bin"
+    cp htotheizzo-gui.sh "$GUI_FIX/"
+    printf 'Electron.app/Contents/MacOS/Electron' > "$GUI_FIX/gui/node_modules/electron/path.txt"
+    cat > "$app/Info.plist" <<'EOF'
+<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+  <key>CFBundleName</key><string>Electron</string>
+  <key>CFBundleDisplayName</key><string>Electron</string>
+</dict>
+</plist>
+EOF
+    cat > "$app/MacOS/Electron" <<'EOF'
+#!/bin/bash
+plist="$(dirname "$0")/../Info.plist"
+echo "args=$* name=$(plutil -extract CFBundleName raw "$plist") display=$(plutil -extract CFBundleDisplayName raw "$plist")"
+EOF
+    cat > "$GUI_FIX/bin/plutil" <<'EOF'
+#!/bin/bash
+[[ "${!#}" == "$HTZ_TEST_ROOT/"* ]] || exit 97
+case "$1" in
+  -replace) echo "$*" >> "$HTZ_TEST_ROOT/plutil_writes"; [[ -z "${STUB_PLUTIL_FAIL:-}" ]] || exit 1 ;;
+esac
+exec /usr/bin/plutil "$@"
+EOF
+    chmod +x "$app/MacOS/Electron" "$GUI_FIX/bin/plutil"
+}
+
+run_gui_fixture() {
+    assert_safe_env
+    : > "$TEST_DIR/plutil_writes"
+    PATH="$GUI_FIX/bin:$PATH" ELECTRON_OVERRIDE_DIST_PATH='' \
+        bash "$GUI_FIX/htotheizzo-gui.sh" "$@" 2>&1
+}
+
+test_gui_app_name() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "GUI launcher names the Electron bundle after productName"
+
+    if [[ "$OSTYPE" != darwin* ]]; then
+        log_pass "Skipped: the menu bar name is macOS only"
+        return
+    fi
+
+    local name fails="" out
+    name=$(jq -r '.productName' gui/package.json)
+    [[ "$name" == htotheizzo ]] || fails+=" productName[$name]"
+
+    make_gui_fixture
+    out=$(run_gui_fixture) || fails+=" exit=$?"
+    [[ "$out" == *"args=. name=$name display=$name"* ]] || fails+=" first-run[$out]"
+
+    # Already named: nothing is rewritten
+    out=$(run_gui_fixture --dev) || fails+=" exit2=$?"
+    [[ "$out" == *"args=. --dev name=$name display=$name"* ]] || fails+=" second-run[$out]"
+    [[ -s "$TEST_DIR/plutil_writes" ]] && fails+=" rewritten"
+
+    # A plist that cannot be written must not stop the launch
+    make_gui_fixture
+    out=$(STUB_PLUTIL_FAIL=1 run_gui_fixture) || fails+=" exit3=$?"
+    [[ "$out" == *"Warning: could not set the app name"*"args=. name=Electron"* ]] || fails+=" write-failure[$out]"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Bundle name set once before launch; a write failure only warns"
+    else
+        log_fail "GUI app name:$fails"
+    fi
+}
+
+run_gui_tests() {
+    log_section "GUI Install and Launcher"
+    test_gui_install_manifest
+    test_gui_app_name
+}
+
 print_summary() {
     echo ""
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
@@ -2047,11 +2162,13 @@ main() {
 
     # TEST_ONLY=sudo runs just the unattended-sudo tests (fast iteration);
     # TEST_ONLY=containment just the mock-mode containment tests;
-    # TEST_ONLY=tm just the Time Machine doctor tests
+    # TEST_ONLY=tm just the Time Machine doctor tests; TEST_ONLY=gui just the GUI
+    # install and launcher tests
     case "$test_only" in
         sudo) run_unattended_sudo_tests ;;
         containment) run_containment_tests ;;
         tm) run_time_machine_tests ;;
+        gui) run_gui_tests ;;
     esac
     if [[ -n "$test_only" ]]; then
         cleanup
@@ -2093,6 +2210,7 @@ main() {
 
     run_unattended_sudo_tests
     run_time_machine_tests
+    run_gui_tests
 
     run_containment_tests
 
