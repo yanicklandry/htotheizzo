@@ -20,6 +20,205 @@ TESTS_FAILED=0
 # Test directory
 TEST_DIR=""
 
+# ============================================================================
+# SAFE ENVIRONMENT
+# ============================================================================
+# test.sh must never change anything on this Mac. Before the first test it
+# builds, inside its own temp dir, a fake HOME and a PATH made only of:
+#   stubs/    recording stubs for every tool htotheizzo.sh can change things
+#             with (package managers, docker, open, osascript, sudo, ...)
+#   safebin/  links to a short list of plain file and text utilities
+# No /usr/bin, /bin, Homebrew or nvm dir is on PATH, so a call that gets past
+# mock mode reaches a stub, never the real tool. Each stub call is appended to
+# $HTZ_STUB_LOG; calls that would change something also go to
+# $HTZ_STUB_MUTATIONS. assert_safe_env refuses to go on otherwise, and every
+# run of htotheizzo.sh goes through htz, which checks it again.
+
+# Tools that get a recording stub. git, plutil and defaults pass read-only
+# calls through to the real tool (git rev-parse, plutil -extract, defaults read
+# of a plist inside the test dir); everything else only records.
+STUB_TOOLS=(
+  brew npm npx pnpm yarn bun deno corepack nvm volta fnm node
+  pip pip3 python python3 pipenv poetry pdm uv uvx pixi conda mamba
+  gem ruby rvm rbenv pyenv goenv nodenv jenv tfenv cargo rustup go
+  composer docker podman code mas claude kav omz apm asdf sdk flutter helm
+  gh gcloud aws az kubectl port nix-env nix-channel mise proto pkgx zinit
+  antibody antigen fisher starship tldr cpan snap flatpak apt apt-get
+  journalctl rpi-update appimage appimageupdatetool AppImageUpdate
+  open osascript softwareupdate sudo su killall pkill defaults tmutil mdutil
+  diskutil purge dscacheutil launchctl xcode-select xcodebuild xcrun simctl
+  pod security curl wget ssh scp rsync git plutil crontab tccutil pmset
+  networksetup systemsetup shortcuts say notify-send nohup caffeinate
+  codesign sqlite3 csreq
+)
+
+# Plain utilities test.sh and htotheizzo.sh need for real (they only read,
+# or write where they are told to: inside the test dir)
+SAFE_TOOLS=(
+  awk basename bash cat chmod cmp comm cp cut date df diff dirname du env expr
+  false find getconf grep gzip head id jq ln ls mkdir mktemp mv od pgrep printf
+  readlink realpath rm rmdir sed seq sh shasum sleep sort stat sw_vers tail tee
+  touch tr true uname uniq uptime wc which who xargs
+)
+
+# The stub every STUB_TOOLS name links to
+write_stub() {
+    cat > "$1" <<'STUB'
+#!/bin/bash
+# test.sh recording stub: see SAFE ENVIRONMENT in test.sh
+tool=${0##*/}
+call="$tool${*:+ $*}"
+printf '%s\n' "$call" >> "${HTZ_STUB_LOG:-/dev/null}"
+mutation() { printf '%s\n' "$call" >> "${HTZ_STUB_MUTATIONS:-/dev/null}"; exit 0; }
+root="${HTZ_TEST_ROOT:-/nonexistent}"
+
+case "$tool" in
+  git)
+    # Read-only subcommands run for real (fixtures are real repos)
+    args=("$@"); i=0; sub=""
+    while (( i < ${#args[@]} )); do
+      case "${args[i]}" in
+        -C|-c) i=$((i + 2)) ;;
+        -*) i=$((i + 1)) ;;
+        *) sub="${args[i]}"; break ;;
+      esac
+    done
+    case "$sub" in
+      ""|rev-parse|symbolic-ref|status|log|diff|show|rev-list|ls-files|describe|cat-file|merge-base)
+        exec /usr/bin/git "$@" ;;
+    esac
+    mutation ;;
+  plutil)
+    case "${1:-}" in -lint|-extract|-p|-type) exec /usr/bin/plutil "$@" ;; esac
+    mutation ;;
+  defaults)
+    if [[ "${1:-}" == read ]]; then
+      if [[ "${2:-}" == "$root/"* && -n "${3:-}" ]]; then
+        f="$2"; [[ "$f" == *.plist ]] || f="$f.plist"
+        exec /usr/bin/plutil -extract "$3" raw -o - "$f"
+      fi
+      if [[ -n "${STUB_AUTO_UPDATE:-}" ]]; then echo "$STUB_AUTO_UPDATE"; exit 0; fi
+      exit 1
+    fi
+    mutation ;;
+  sudo)
+    case "$*" in "-n true"|"-v"|"-k -n /usr/bin/true "*) exit 1 ;; esac
+    mutation ;;
+esac
+
+# Read-only probes, some with canned output that sends the run down the
+# longest path (outdated packages, installed plugins, ...)
+case "$call" in
+  *" --version"|*" -v"|*" -V"|*" version"|*" --help") echo "$tool 9.9.9 (stub)"; exit 0 ;;
+  "brew --cache"*) echo "$HOME/Library/Caches/Homebrew"; exit 0 ;;
+  "brew list --cask"*) echo "stubcask"; exit 0 ;;
+  "brew info --cask"*) echo '{"target": "/Applications/StubCask.app"}'; exit 0 ;;
+  "brew outdated"*|"brew list"*|"brew info"*|"brew uses"*|"brew config"*|"brew --prefix"*|"brew doctor"*) exit 0 ;;
+  "brew bundle check"*) exit 1 ;;
+  "npm outdated -g --depth=0 --json") echo '{"left-pad":{"current":"1.0.0"}}'; exit 0 ;;
+  "npm outdated"*|"npm ls"*|"npm root"*) exit 0 ;;
+  "pip freeze"*|"pip3 freeze"*) echo "requests==2.0.0"; exit 0 ;;
+  "pip list"*|"pip3 list"*) exit 0 ;;
+  "gem env gemdir") echo "$HOME/.gem"; exit 0 ;;
+  "gem env"*|"gem list"*) exit 0 ;;
+  "cargo install --list") printf 'cargo-update v1.0.0:\n    cargo-install-update\ncargo-cache v0.8.3:\n    cargo-cache\n'; exit 0 ;;
+  "rustup check"*) exit 0 ;;
+  "docker info"*|"podman info"*) exit 0 ;;
+  "pyenv root"|"rbenv root"|"goenv root"|"nodenv root") echo "$HOME/.$tool"; exit 0 ;;
+  "xcode-select -p"|"xcode-select --print-path") exit 2 ;;
+  "xcodebuild -license check") exit 1 ;;
+  "xcrun simctl help"*|"xcrun simctl list"*) exit 0 ;;
+  "softwareupdate --list"*|"softwareupdate -l"*)
+    printf '%b' "${STUB_SWU_LIST:-Software Update found the following new or updated software:\n* Label: Safari99-99\n\tTitle: Safari, Version: 99, Size: 1K, Recommended: YES,\n}"; exit 0 ;;
+  "tmutil destinationinfo"*|"tmutil isexcluded"*|"tmutil status"*|"tmutil latestbackup"*|"tmutil listbackups"*|"tmutil listlocalsnapshots"*|"tmutil machinedirectory"*) exit 0 ;;
+  "mdutil -s"*|"diskutil info"*|"diskutil list"*) exit 0 ;;
+  "launchctl print"*|"launchctl list"*) exit 1 ;;
+  "osascript -e application \""*"\" is running") echo false; exit 0 ;;
+  "security find-generic-password"*) exit 44 ;;
+  "curl -fsS --max-time 5 -o /dev/null "*) exit 7 ;;
+  "snap refresh --list"*|"snap list"*|"apt-get -s "*|"flatpak list"*) exit 0 ;;
+  "pmset -g"*) echo "Now drawing from 'AC Power'"; exit 0 ;;
+  "codesign --verify"*|"sqlite3 -readonly"*) exit 1 ;;
+esac
+mutation
+STUB
+    chmod +x "$1"
+}
+
+# Build the stub PATH and fake HOME under TEST_DIR and switch to them
+init_safe_env() {
+    # Real HOME, from the user database: HOME itself may already be fake
+    REAL_HOME=$(eval echo "~$(id -un)")
+    HTZ_TEST_ROOT="$TEST_DIR"
+    local stubs="$TEST_DIR/stubs" safebin="$TEST_DIR/safebin" t src
+    mkdir -p "$stubs" "$safebin" "$TEST_DIR/home" "$TEST_DIR/tmp"
+    write_stub "$TEST_DIR/stub"
+    for t in "${STUB_TOOLS[@]}"; do ln -s "$TEST_DIR/stub" "$stubs/$t"; done
+    for t in "${SAFE_TOOLS[@]}"; do
+        for src in "/usr/bin/$t" "/bin/$t"; do
+            if [[ -x "$src" ]]; then ln -s "$src" "$safebin/$t"; break; fi
+        done
+    done
+    HTZ_STUB_LOG="$TEST_DIR/stub_log"
+    HTZ_STUB_MUTATIONS="$TEST_DIR/stub_mutations"
+    : > "$HTZ_STUB_LOG"; : > "$HTZ_STUB_MUTATIONS"
+    export HTZ_TEST_ROOT HTZ_STUB_LOG HTZ_STUB_MUTATIONS
+    export PATH="$stubs:$safebin" HOME="$TEST_DIR/home" TMPDIR="$TEST_DIR/tmp"
+    hash -r
+}
+
+# Exit 2 unless HOME and every PATH entry are inside TEST_DIR and every
+# stubbed tool resolves to a stub. Called before every htotheizzo.sh run.
+assert_safe_env() {
+    local why="" p t
+    if [[ -z "${HTZ_TEST_ROOT:-}" || "$HTZ_TEST_ROOT" != "$TEST_DIR" || ! -d "$TEST_DIR/stubs" ]]; then
+        why+=" no-test-dir"
+    fi
+    [[ "$HOME" == "$TEST_DIR/"* ]] || why+=" HOME=$HOME"
+    [[ -n "${REAL_HOME:-}" && "$HOME" != "$REAL_HOME" && "$HOME" != "$REAL_HOME/"* ]] || why+=" HOME-is-real"
+    # An empty entry means "current directory" (the real repo); bash drops a
+    # trailing one when splitting, so check for it here.
+    [[ "$PATH" == :* || "$PATH" == *: || "$PATH" == *::* ]] && why+=" PATH-empty-entry"
+    local IFS=:
+    for p in $PATH; do
+        [[ "$p" == "$TEST_DIR/"* ]] || why+=" PATH-entry=$p"
+    done
+    unset IFS
+    for t in "${STUB_TOOLS[@]}"; do
+        p=$(type -P "$t" 2>/dev/null || true)
+        [[ "$p" == "$TEST_DIR/"* ]] || why+=" $t=${p:-missing}"
+    done
+    local _d _f
+    while read -r _d _f t; do
+        [[ "$_f" == *x* && -n "$t" ]] && why+=" exported-function=$t"
+    done <<< "$(declare -F)"
+    if [[ -n "$why" ]]; then
+        echo "test.sh: refusing to run htotheizzo.sh outside its stub PATH and fake HOME:$why" >&2
+        exit 2
+    fi
+}
+
+# Run ./htotheizzo.sh (or the script given in HTZ_SCRIPT) inside the safe
+# environment. Without MOCK_MODE it must be limited to selected sections
+# (only_<name>=1) or be a command that changes nothing (--help, --status, ...).
+htz() {
+    assert_safe_env
+    if [[ -z "${MOCK_MODE:-}" ]]; then
+        local name only=""
+        for name in $(compgen -e); do
+            case "$name" in only_*) [[ "$name" =~ ^only_[a-z0-9_]+$ && -n "${!name}" ]] && only=1 ;; esac
+        done
+        case " $* " in
+            *" --mock "*|*" --dry-run "*|*" --help "*|*" --status "*|*" --uninstall-sudoers "*) only=1 ;;
+        esac
+        if [[ -z "$only" ]]; then
+            echo "test.sh: refusing a real (non-mock) run without only_<name>=1" >&2
+            return 99
+        fi
+    fi
+    "${HTZ_SCRIPT:-./htotheizzo.sh}" "$@"
+}
+
 # Run htotheizzo.sh with all package managers skipped (fast, safe for CI/tests).
 # Keeps health checks, logging, and structural features active.
 # Usage: run_htotheizzo_fast [extra args] > log 2>&1
@@ -49,7 +248,7 @@ run_htotheizzo_fast() {
     skip_antibody=1 skip_zinit=1 skip_jenv=1 \
     skip_self_update=1 \
     skip_size_estimate=1 \
-    ./htotheizzo.sh "$@"
+    htz "$@"
 }
 
 log() {
@@ -78,12 +277,40 @@ log_fail() {
 }
 
 setup() {
-    TEST_DIR=$(mktemp -d -t htotheizzo_test.XXXXXX)
+    # Drop settings inherited from the caller's shell: they would change
+    # what the runs below do (an exported only_x, LOG_FILE, ANTARES_DIR, ...)
+    local name
+    for name in $(compgen -e); do
+        case "$name" in
+            skip_*|only_*|force_*|spotlight_rebuild|MOCK_MODE|SKIP_SUDO|VERBOSE_MODE|UNATTENDED|CREATE_SNAPSHOT|\
+            LOG_FILE|ANTARES_*|SPARKLE_APP_DIRS|HTOTHEIZZO_*|HOMEBREW_*|XDG_STATE_HOME|WEEKLY_CACHE_CLEAN_DAYS|STUB_*|TM_*|HTZ_*|\
+            GIT_*|BASH_ENV|ENV|CDPATH|XDG_CONFIG_HOME|XDG_DATA_HOME|XDG_CACHE_HOME)
+                # GIT_DIR from a git hook would point the fixture git calls at
+                # the real repo; BASH_ENV runs in every child bash and could
+                # put the real PATH back after assert_safe_env.
+                unset "$name" ;;
+        esac
+    done
+    # Exported bash functions (export -f sudo) run in every child bash before
+    # PATH is searched, so a stub could be bypassed: stop exporting them.
+    local _d _f
+    while read -r _d _f name; do
+        # shellcheck disable=SC2163  # unexport the function whose name is in $name
+        [[ "$_f" == *x* && -n "$name" ]] && export -nf "$name"
+    done <<< "$(declare -F)"
+    TEST_DIR=$(mktemp -d "${TMPDIR:-/tmp}/htotheizzo_test.XXXXXX")
+    TEST_DIR=$(cd -P "$TEST_DIR" && pwd)
+    trap cleanup EXIT
     log "Test directory: $TEST_DIR"
+    init_safe_env
+    assert_safe_env
+    log "Safe environment: HOME=$HOME PATH=$PATH"
 }
 
 cleanup() {
+    [[ -n "${TEST_KEEP:-}" ]] && { echo "kept $TEST_DIR"; return 0; }
     if [[ -n "$TEST_DIR" && -d "$TEST_DIR" ]]; then
+        chmod -R u+rwx "$TEST_DIR" 2>/dev/null || true
         rm -rf "$TEST_DIR"
     fi
 }
@@ -111,6 +338,23 @@ cleanup() {
 # Tests should set:
 #   ANTARES_DIR="$fixture_dir/antares"
 #   SPARKLE_APP_DIRS="$fixture_dir/Applications"
+# Write <contents_dir>/Info.plist with a SUFeedURL. The script reads it with
+# `defaults read <app>/Contents/Info SUFeedURL`; the defaults stub answers
+# that with plutil, so the real defaults(1) is never run.
+write_info_plist() {  # contents_dir  feed_url
+    mkdir -p "$1"
+    cat > "$1/Info.plist" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>SUFeedURL</key>
+  <string>$2</string>
+</dict>
+</plist>
+EOF
+}
+
 make_sparkle_fixture() {
     local fixture_dir="$1"
     local app_name="${2:-TestApp}"
@@ -123,9 +367,7 @@ make_sparkle_fixture() {
     mkdir -p "$app_contents"
     mkdir -p "$(dirname "$stub_path")"
 
-    # Write SUFeedURL into the Info.plist using defaults(1) so that
-    # `defaults read ... SUFeedURL` works identically to production code.
-    defaults write "$app_contents/Info" SUFeedURL "$feed_url"
+    write_info_plist "$app_contents" "$feed_url"
 
     # Write stub updater — records args to sentinel, honours STUB_EXIT_CODE
     cat > "$stub_path" <<'STUB'
@@ -155,7 +397,7 @@ test_skip_flags() {
         skip_softwareupdate=1 skip_disk_maintenance=1 skip_system_maintenance=1 \
         skip_spotlight=1 skip_launchpad=1 skip_xcode_select=1 \
         skip_battery_check=1 \
-        ./htotheizzo.sh 2>&1 || true)
+        htz 2>&1 || true)
 
     # Use || true: grep -c exits 1 on zero matches but still prints "0"
     local skipped_brew; skipped_brew=$(echo "$output" | grep -c "Skipped brew" || true)
@@ -448,7 +690,7 @@ test_help_flag() {
 
     # Capture all output first to avoid SIGPIPE from grep -q exiting early
     local output
-    output=$(./htotheizzo.sh --help 2>&1)
+    output=$(htz --help 2>&1)
     if echo "$output" | grep -q "comprehensive system update"; then
         log_pass "Help text displays correctly"
     else
@@ -464,7 +706,7 @@ test_dry_run_flag() {
     local output
     output=$(skip_file_logging=1 skip_softwareupdate=1 skip_disk_maintenance=1 \
         skip_system_maintenance=1 skip_spotlight=1 skip_launchpad=1 skip_xcode_select=1 \
-        ./htotheizzo.sh --mock 2>&1)
+        htz --mock 2>&1)
 
     if echo "$output" | grep -q "MOCK mode"; then
         log_pass "Mock mode flag works"
@@ -525,7 +767,7 @@ test_sparkle_skip_flag() {
     TESTS_RUN=$((TESTS_RUN + 1))
     log_test "skip_sparkle=1 bypasses Sparkle section"
 
-    local fixture_dir; fixture_dir=$(mktemp -d)
+    local fixture_dir; fixture_dir=$(mktemp -d "$TMPDIR/fixture.XXXXXX")
     make_sparkle_fixture "$fixture_dir" "TestApp" "https://example.com/appcast.xml"
     local sentinel="$fixture_dir/stub_args"
 
@@ -547,7 +789,7 @@ test_sparkle_skip_flag() {
              skip_tfenv=1 skip_gh=1 skip_gcloud=1 skip_az=1 \
              skip_pod=1 skip_kav=1 skip_apm=1 skip_fisher=1 \
              skip_antibody=1 skip_zinit=1 skip_self_update=1 skip_size_estimate=1 \
-             ./htotheizzo.sh 2>&1 || true)
+             htz 2>&1 || true)
 
     local skipped; skipped=$(echo "$output" | grep -c "Skipped sparkle" || true)
     local stub_invoked=0; [[ -f "$sentinel" ]] && stub_invoked=1
@@ -565,7 +807,7 @@ test_sparkle_missing_antares() {
     TESTS_RUN=$((TESTS_RUN + 1))
     log_test "Missing antares updater skips cleanly without warning"
 
-    local empty_dir; empty_dir=$(mktemp -d)
+    local empty_dir; empty_dir=$(mktemp -d "$TMPDIR/fixture.XXXXXX")
     local output
     output=$(ANTARES_DIR="$empty_dir" \
              MOCK_MODE=1 skip_file_logging=1 \
@@ -582,7 +824,7 @@ test_sparkle_missing_antares() {
              skip_tfenv=1 skip_gh=1 skip_gcloud=1 skip_az=1 \
              skip_pod=1 skip_kav=1 skip_apm=1 skip_fisher=1 \
              skip_antibody=1 skip_zinit=1 skip_self_update=1 skip_size_estimate=1 \
-             ./htotheizzo.sh 2>&1 || true)
+             htz 2>&1 || true)
 
     rm -rf "$empty_dir"
 
@@ -601,7 +843,7 @@ test_sparkle_mock_mode() {
     TESTS_RUN=$((TESTS_RUN + 1))
     log_test "MOCK_MODE never invokes the Sparkle updater"
 
-    local fixture_dir; fixture_dir=$(mktemp -d)
+    local fixture_dir; fixture_dir=$(mktemp -d "$TMPDIR/fixture.XXXXXX")
     make_sparkle_fixture "$fixture_dir" "MockApp" "https://example.com/appcast.xml"
     local sentinel="$fixture_dir/stub_args"
 
@@ -623,7 +865,7 @@ test_sparkle_mock_mode() {
              skip_tfenv=1 skip_gh=1 skip_gcloud=1 skip_az=1 \
              skip_pod=1 skip_kav=1 skip_apm=1 skip_fisher=1 \
              skip_antibody=1 skip_zinit=1 skip_self_update=1 skip_size_estimate=1 \
-             ./htotheizzo.sh 2>&1 || true)
+             htz 2>&1 || true)
 
     local has_mock; has_mock=$(echo "$output" | grep -c "\[MOCK\] Would update Sparkle app" || true)
     local stub_invoked=0; [[ -f "$sentinel" ]] && stub_invoked=1
@@ -641,11 +883,10 @@ test_sparkle_delegation() {
     TESTS_RUN=$((TESTS_RUN + 1))
     log_test "Only valid-feed apps delegated; absolute path passed to updater"
 
-    local fixture_dir; fixture_dir=$(mktemp -d)
+    local fixture_dir; fixture_dir=$(mktemp -d "$TMPDIR/fixture.XXXXXX")
     make_sparkle_fixture "$fixture_dir" "GoodApp" "https://example.com/appcast.xml"
     # Add a second app with non-http feed -- should be silently skipped
-    mkdir -p "$fixture_dir/Applications/BadApp.app/Contents"
-    defaults write "$fixture_dir/Applications/BadApp.app/Contents/Info" SUFeedURL "file:///local/feed.xml"
+    write_info_plist "$fixture_dir/Applications/BadApp.app/Contents" "file:///local/feed.xml"
     local sentinel="$fixture_dir/stub_args"
 
     local output
@@ -668,7 +909,7 @@ test_sparkle_delegation() {
              skip_tfenv=1 skip_gh=1 skip_gcloud=1 skip_az=1 \
              skip_pod=1 skip_kav=1 skip_apm=1 skip_fisher=1 \
              skip_antibody=1 skip_zinit=1 skip_self_update=1 skip_size_estimate=1 \
-             ./htotheizzo.sh 2>&1 || true)
+             htz 2>&1 || true)
 
     local invocation_count=0
     [[ -f "$sentinel" ]] && invocation_count=$(wc -l < "$sentinel" | tr -d ' ')
@@ -693,10 +934,9 @@ test_sparkle_antares_ignore() {
     TESTS_RUN=$((TESTS_RUN + 1))
     log_test "App in antares' updates-ignore.txt is skipped, others still update"
 
-    local fixture_dir; fixture_dir=$(mktemp -d)
+    local fixture_dir; fixture_dir=$(mktemp -d "$TMPDIR/fixture.XXXXXX")
     make_sparkle_fixture "$fixture_dir" "IgnoredApp" "https://example.com/appcast.xml"
-    mkdir -p "$fixture_dir/Applications/KeptApp.app/Contents"
-    defaults write "$fixture_dir/Applications/KeptApp.app/Contents/Info" SUFeedURL "https://example.com/appcast.xml"
+    write_info_plist "$fixture_dir/Applications/KeptApp.app/Contents" "https://example.com/appcast.xml"
     local sentinel="$fixture_dir/stub_args"
 
     local antares_home="$fixture_dir/antares-home"
@@ -726,7 +966,7 @@ test_sparkle_antares_ignore() {
              skip_tfenv=1 skip_gh=1 skip_gcloud=1 skip_az=1 \
              skip_pod=1 skip_kav=1 skip_apm=1 skip_fisher=1 \
              skip_antibody=1 skip_zinit=1 skip_self_update=1 skip_size_estimate=1 \
-             ./htotheizzo.sh 2>&1 || true)
+             htz 2>&1 || true)
 
     local invocation_count=0
     [[ -f "$sentinel" ]] && invocation_count=$(wc -l < "$sentinel" | tr -d ' ')
@@ -752,7 +992,7 @@ test_sparkle_no_apps_found() {
     TESTS_RUN=$((TESTS_RUN + 1))
     log_test "Empty app dir produces 'No Sparkle apps found' log"
 
-    local fixture_dir; fixture_dir=$(mktemp -d)
+    local fixture_dir; fixture_dir=$(mktemp -d "$TMPDIR/fixture.XXXXXX")
     # Create antares stub so we pass the updater-exists check
     mkdir -p "$fixture_dir/antares/bin"
     printf '#!/usr/bin/env bash\n' > "$fixture_dir/antares/bin/updates-apply.sh"
@@ -764,6 +1004,7 @@ test_sparkle_no_apps_found() {
     local output
     output=$(ANTARES_DIR="$fixture_dir/antares" \
              SPARKLE_APP_DIRS="$apps_dir" \
+             MOCK_MODE='' only_sparkle=1 HOME="$fixture_dir/home" skip_notifications=1 \
              SKIP_SUDO=1 \
              skip_file_logging=1 \
              skip_softwareupdate=1 skip_xcode_select=1 skip_disk_maintenance=1 \
@@ -779,7 +1020,7 @@ test_sparkle_no_apps_found() {
              skip_tfenv=1 skip_gh=1 skip_gcloud=1 skip_az=1 \
              skip_pod=1 skip_kav=1 skip_apm=1 skip_fisher=1 \
              skip_antibody=1 skip_zinit=1 skip_self_update=1 skip_size_estimate=1 \
-             ./htotheizzo.sh 2>&1 || true)
+             htz 2>&1 || true)
 
     rm -rf "$fixture_dir"
 
@@ -796,7 +1037,7 @@ test_sparkle_failure_tolerance() {
     TESTS_RUN=$((TESTS_RUN + 1))
     log_test "Per-app failure logged as warning and run continues"
 
-    local fixture_dir; fixture_dir=$(mktemp -d)
+    local fixture_dir; fixture_dir=$(mktemp -d "$TMPDIR/fixture.XXXXXX")
     make_sparkle_fixture "$fixture_dir" "FailApp" "https://example.com/appcast.xml"
     local sentinel="$fixture_dir/stub_args"
 
@@ -821,7 +1062,7 @@ test_sparkle_failure_tolerance() {
              skip_tfenv=1 skip_gh=1 skip_gcloud=1 skip_az=1 \
              skip_pod=1 skip_kav=1 skip_apm=1 skip_fisher=1 \
              skip_antibody=1 skip_zinit=1 skip_self_update=1 skip_size_estimate=1 \
-             ./htotheizzo.sh 2>&1 || true)
+             htz 2>&1 || true)
     exit_code=$?
 
     rm -rf "$fixture_dir"
@@ -849,8 +1090,269 @@ test_sparkle_regression() {
 }
 
 # ============================================================================
-# SUMMARY
+# MOCK MODE CONTAINMENT TESTS
 # ============================================================================
+
+test_safe_env_refuses() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "test.sh refuses to run htotheizzo.sh outside its stub PATH and fake HOME"
+
+    local fails="" out rc
+    out=$(PATH="$PATH:/usr/bin:/bin" htz --help 2>&1) && rc=0 || rc=$?
+    [[ $rc -eq 2 && "$out" == *"refusing"*"PATH-entry=/usr/bin"* ]] || fails+=" system-path($rc)"
+    out=$(PATH="$PATH:" htz --help 2>&1) && rc=0 || rc=$?
+    [[ $rc -eq 2 && "$out" == *"PATH-empty-entry"* ]] || fails+=" empty-path-entry($rc)"
+    out=$(HOME="$REAL_HOME" htz --help 2>&1) && rc=0 || rc=$?
+    [[ $rc -eq 2 && "$out" == *"refusing"*"HOME"* ]] || fails+=" real-home($rc)"
+    local brew_link="$TEST_DIR/stubs/brew"
+    mv "$brew_link" "$TEST_DIR/brew.off"
+    out=$(htz --help 2>&1) && rc=0 || rc=$?
+    mv "$TEST_DIR/brew.off" "$brew_link"
+    [[ $rc -eq 2 && "$out" == *"brew=missing"* ]] || fails+=" missing-stub($rc)"
+    out=$(only_x='' htz 2>&1) && rc=0 || rc=$?
+    [[ $rc -eq 99 && "$out" == *"without only_"* ]] || fails+=" real-run-not-refused($rc)"
+    # An exported function would run in the child bash before the stub
+    # shellcheck disable=SC2329  # sudo is only exported, never called here
+    out=$(sudo() { :; }; export -f sudo; htz --help 2>&1) && rc=0 || rc=$?
+    [[ $rc -eq 2 && "$out" == *"exported-function=sudo"* ]] || fails+=" exported-function($rc)"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Refuses a system PATH, the real HOME, a missing stub, an exported function and an unscoped real run"
+    else
+        log_fail "Safe environment checks:$fails"
+    fi
+}
+
+test_only_mode_detection() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "_only_mode_active is reliable under pipefail with a large environment"
+
+    local result results="" shell
+    sed -n '/^_only_mode_active() {/,/^}/p' htotheizzo.sh > "$TEST_DIR/only_mode_fn.sh"
+    cat > "$TEST_DIR/only_mode_check.sh" <<'EOF'
+        set -euo pipefail
+        eval "$(cat "$1")"
+        # ~600 KB of environment (under ARG_MAX) around the only_ var:
+        # env | grep -q used to die of SIGPIPE here and report "no only_
+        # mode", so every section ran.
+        pad=$(head -c 2000 /dev/zero | tr '\0' x)
+        for i in $(seq 1 150); do export "a_pad_$i=$pad" "z_pad_$i=$pad"; done
+        r=""
+        export only_brew=1
+        for i in $(seq 1 20); do _only_mode_active && r+="y" || r+="n"; done
+        r+=" "
+        export only_brew=
+        _only_mode_active && r+="empty-counted " || true
+        unset only_brew
+        # shellcheck disable=SC2034  # set on purpose, not exported
+        only_local=1
+        _only_mode_active && r+="unexported-counted " || true
+        export only_pip3=1
+        _only_mode_active || r+="digit-name-missed "
+        echo "$r"
+EOF
+    # The script runs under /bin/bash (3.2 on macOS): check that one too.
+    for shell in "$BASH" /bin/bash; do
+        [[ -x "$shell" ]] || continue
+        result=$("$shell" "$TEST_DIR/only_mode_check.sh" "$TEST_DIR/only_mode_fn.sh" 2>&1) || true
+        [[ "$result" == "yyyyyyyyyyyyyyyyyyyy " ]] || results+=" $shell:'$result'"
+    done
+
+    # Through the whole script: with only_brew=1 and a large environment,
+    # brew runs (as [MOCK]) and nothing else does.
+    local out
+    out=$(
+        pad=$(head -c 2000 /dev/zero | tr '\0' x)
+        for i in $(seq 1 150); do export "a_pad_$i=$pad" "z_pad_$i=$pad"; done
+        MOCK_MODE=1 only_brew=1 htz 2>&1
+    ) || results+=" full-run-exit=$?"
+    [[ "$out" == *"[MOCK] Would run: brew upgrade"* ]] || results+=" brew-not-run"
+    [[ "$out" == *"docker system prune"* || "$out" == *"npm install -g"* ]] && results+=" other-sections-ran"
+
+    if [[ -z "$results" ]]; then
+        log_pass "only_ mode detected 20/20 times (also /bin/bash); empty, unexported and digit names handled; only_brew=1 runs brew only"
+    else
+        log_fail "Unreliable only_ detection:$results"
+    fi
+}
+
+# Fake HOME and fixtures that send a full run down every path the stubs can
+# reach: caches to clean, version-manager checkouts to pull, plugins to update,
+# an antares checkout and a Sparkle app.
+make_containment_fixture() {
+    local h="$HOME" root="$TEST_DIR/contain" d
+    mkdir -p "$root"
+    for d in Library/Caches/Firefox/cache2 Library/Caches/Google/Chrome/Cache \
+             Library/Caches/com.apple.Safari Library/Caches/SomeApp \
+             .gradle/caches .cargo/registry/cache .cargo/registry/src \
+             .tmux/plugins/tpm/bin .local/share/zinit/zinit.git .antigen \
+             .pyenv/.git .rbenv/.git .rbenv/plugins/ruby-build/.git .goenv/.git \
+             .nodenv/.git .nodenv/plugins/node-build/.git .tfenv/.git .jenv/.git \
+             .claude .gem; do
+        mkdir -p "$h/$d"
+    done
+    touch "$h/Library/Caches/Firefox/a.tmp" "$h/Library/Caches/Firefox/cache2/entry" \
+          "$h/Library/Caches/Google/Chrome/b.tmp" "$h/Library/Caches/Google/Chrome/Cache/entry" \
+          "$h/Library/Caches/com.apple.Safari/Cache.db" "$h/Library/Caches/SomeApp/c.log" \
+          "$h/.gradle/caches/x.jar" "$h/.cargo/registry/cache/x.crate" "$h/.cargo/registry/src/x.rs" \
+          "$h/.antigen/antigen.zsh" "$h/.claude/gsd-file-manifest.json"
+    echo 'brew "jq"' > "$h/.Brewfile"
+    ln -s "$TEST_DIR/stub" "$h/.tmux/plugins/tpm/bin/update_plugins"
+
+    # antares: a clone with origin/HEAD, on its default branch, clean
+    local g=(/usr/bin/git -c user.name=test -c user.email=test@example.invalid -c init.defaultBranch=main)
+    mkdir -p "$root/antares-src/bin"
+    ln -s "$TEST_DIR/stub" "$root/antares-src/bin/install.sh"
+    ln -s "$TEST_DIR/stub" "$root/antares-src/bin/updates-apply.sh"
+    "${g[@]}" -C "$root/antares-src" init -q
+    "${g[@]}" -C "$root/antares-src" add -A
+    "${g[@]}" -C "$root/antares-src" commit -qm fixture
+    "${g[@]}" clone -q --bare "$root/antares-src" "$root/antares.git"
+    "${g[@]}" clone -q "$root/antares.git" "$root/antares"
+    write_info_plist "$root/Applications/SomeSparkleApp.app/Contents" "https://example.com/appcast.xml"
+    mkdir -p "$root/antares-home"
+}
+
+# Every file and dir under the fake HOME and the fixtures, with size and mtime
+containment_snapshot() {
+    # .git internals left out: git status may refresh an index
+    find "$HOME" "$TEST_DIR/contain" "$TMPDIR" -name .git -prune -o -exec stat -f '%N %z %m %p' {} + | sort
+    # The script runs from the repo (main cd's to its own dir): a relative-path
+    # mutation would land in the checkout. .git, node_modules and nested
+    # worktrees left out (git status may refresh an index; size).
+    find "$PWD" \( -name .git -o -name node_modules -o -name .claude \) -prune -o -exec stat -f '%N %z %m %p' {} + | sort
+    # The one fixed path outside HOME the script writes (outside mock mode)
+    stat -f '%N %z %m' /tmp/htotheizzo_last_snapshot.txt 2>/dev/null || echo "no /tmp snapshot marker"
+}
+
+test_mock_containment() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "MOCK_MODE full run: no mutating call reaches any tool, nothing on disk changes"
+
+    make_containment_fixture
+    local out rc fails="" root="$TEST_DIR/contain"
+    containment_snapshot > "$TEST_DIR/contain.before"
+    : > "$HTZ_STUB_LOG"; : > "$HTZ_STUB_MUTATIONS"
+
+    # No skip_ flags: every section runs. Twice: the second run covers the
+    # verbose branches and --create-snapshot.
+    local verbose
+    for verbose in "" 1; do
+        out=$(MOCK_MODE=1 VERBOSE_MODE="$verbose" spotlight_rebuild=1 \
+              ANTARES_DIR="$root/antares" ANTARES_HOME="$root/antares-home" \
+              SPARKLE_APP_DIRS="$root/Applications" \
+              htz ${verbose:+--create-snapshot} 2>&1) && rc=0 || rc=$?
+        [[ $rc -eq 0 ]] || fails+=" exit${verbose:+-verbose}=$rc"
+        echo "$out" > "$TEST_DIR/containment${verbose:+-verbose}.log"
+    done
+
+    if [[ -s "$HTZ_STUB_MUTATIONS" ]]; then
+        fails+=" mutating-calls[$(sort -u "$HTZ_STUB_MUTATIONS" | tr '\n' '|')]"
+    fi
+    containment_snapshot > "$TEST_DIR/contain.after"
+    if ! cmp -s "$TEST_DIR/contain.before" "$TEST_DIR/contain.after"; then
+        fails+=" files-changed[$({ diff "$TEST_DIR/contain.before" "$TEST_DIR/contain.after" || true; } | grep '^[<>]' | head -8 | tr '\n' '|')]"
+    fi
+
+    # The run really went down those paths (not skipped, not aborted early):
+    # each of these must be logged as [MOCK] instead of being run.
+    local expected
+    grep -F '[MOCK]' "$TEST_DIR/containment.log" > "$TEST_DIR/containment.mock" || true
+    for expected in "brew upgrade --cask --greedy" "brew upgrade" "brew cleanup -s" "brew autoremove" \
+        "brew bundle install" "brew services cleanup" "brew cleanup --prune=all" "xcode-select --install" \
+        "sudo softwareupdate --install" "mas upgrade" "pod repo update" "sudo /usr/sbin/purge" \
+        "(Firefox cache cleanup)" "(User cache cleanup)" "sudo mdutil -E /" "defaults write com.apple.dock" \
+        "killall Dock" "git pull" "code --update-extensions" "claude --dangerously-skip-permissions" \
+        "npm install -g npm" "npm install -g left-pad@latest" "npm cache" "corepack enable" "yarn cache clean" \
+        "nvm install stable" "pip install -U --user" "pip3 install -U --user" "python3 -m pip install" \
+        "rustup update" "cargo install-update -a" "cargo cache --autoclean" "pnpm update -g" "deno upgrade" \
+        "composer global update" "docker system prune -af --volumes" "docker builder prune -f" \
+        "asdf update" "conda update --all -y" "mamba update --all -y" "update_plugins all" "go install" \
+        "uv self update" "uv cache" "gh extension upgrade --all" "gcloud components update" "az upgrade --yes" \
+        "sudo port selfupdate" "nix-env -u" "mise upgrade" "proto upgrade" "pkgx --sync" "zinit update --all" \
+        "antigen update" "tldr --update" "rvm get stable" "gem update" "gem cleanup" \
+        "Would update Sparkle app: SomeSparkleApp" "Would send notification" "Would log to"; do
+        grep -qF -- "$expected" "$TEST_DIR/containment.mock" || fails+=" not-reached[$expected]"
+    done
+    grep -F '[MOCK]' "$TEST_DIR/containment-verbose.log" > "$TEST_DIR/containment-verbose.mock" || true
+    grep -qF "sudo tmutil localsnapshot" "$TEST_DIR/containment-verbose.mock" || fails+=" not-reached[sudo tmutil localsnapshot]"
+    grep -q '\[MOCK\] git -C .*antares pull --ff-only' "$TEST_DIR/containment.log" || fails+=" not-reached[antares]"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "$(grep -c '\[MOCK\]' "$TEST_DIR/containment.log") steps logged as [MOCK]; 0 mutating calls; fake HOME unchanged"
+    else
+        log_fail "Mock mode is not contained:$fails"
+    fi
+}
+
+test_mock_setup_flags() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "--mock with setup flags (launchd agent, sudo rule) changes nothing"
+
+    local fails="" out flag home="$TEST_DIR/home-setup"
+    mkdir -p "$home"
+    : > "$HTZ_STUB_MUTATIONS"
+    for flag in --install-launchd --uninstall-launchd --install-sudoers --uninstall-sudoers --install-cron; do
+        out=$(HOME="$home" htz --mock "$flag" 2>&1) || fails+=" $flag-exit"
+        [[ "$out" == *"[MOCK] Would run: htotheizzo.sh $flag"* ]] || fails+=" $flag-not-mocked"
+        # Mock flag after the setup flag must count too
+        out=$(HOME="$home" htz "$flag" --dry-run 2>&1) || fails+=" $flag-dry-run-after-exit"
+        [[ "$out" == *"[MOCK] Would run: htotheizzo.sh $flag"* ]] || fails+=" $flag-dry-run-after-not-mocked"
+    done
+    [[ -n "$(find "$home" -mindepth 1)" ]] && fails+=" files-written[$(find "$home" -mindepth 1 | tr '\n' ' ')]"
+    [[ -s "$HTZ_STUB_MUTATIONS" ]] && fails+=" mutating-calls[$(tr '\n' '|' < "$HTZ_STUB_MUTATIONS")]"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Setup flags are only logged in mock mode"
+    else
+        log_fail "Setup flags in mock mode:$fails"
+    fi
+}
+
+# Static checks that keep test_mock_containment meaningful for new code:
+# a tool without a stub would be "not installed" here, so its section would be
+# skipped and never checked; a system tool called by absolute path bypasses the
+# stub PATH (defaults writes through cfprefsd whatever HOME says).
+test_static_guards() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "Every gated tool has a stub; no unexpected absolute-path system command"
+
+    local fails="" name
+    # timeout/gtimeout are left out on purpose (absent = no time limit);
+    # uptime is a plain utility in safebin.
+    grep -oE '(command_exists|_dev_tool_present|command -v) [a-zA-Z0-9_.-]+' htotheizzo.sh | awk '{print $NF}' | sort -u > "$TEST_DIR/gated-tools"
+    while read -r name; do
+        [[ " ${STUB_TOOLS[*]} timeout gtimeout uptime " == *" $name "* ]] || fails+=" no-stub[$name]"
+    done < "$TEST_DIR/gated-tools"
+    # Allowed: read-only or harmless (shasum, visudo, true), only ever run
+    # through sudo (shadowed in mock mode, a stub in tests), zsh in the launchd
+    # plist text, and "$dir"/bin/install-*.sh (not a system path).
+    local allowed=" /usr/bin/shasum /usr/sbin/visudo /usr/bin/true /usr/bin/install /usr/sbin/diskutil /usr/sbin/purge /usr/libexec/locate.updatedb /usr/bin/dscacheutil /usr/bin/killall /bin/zsh /bin/install- "
+    # Homebrew, /usr/local and app bundles too: those would reach a real tool
+    # whatever PATH says. Allowed: the claude fallback paths (mock-guarded
+    # update_claude) and /opt/homebrew in a log hint and path checks.
+    allowed+="/opt/homebrew /opt/homebrew/bin/claude /usr/local/bin/claude "
+    { grep -vE '^[[:space:]]*#' htotheizzo.sh | grep -oE "(^|[[:space:]\"'(>;|&=])(/(usr/)?(s?bin|libexec)|/opt|/usr/local|/Applications)/[A-Za-z0-9._-]+(/[A-Za-z0-9._-]+)*" || true; } \
+        | sed -E "s/^[[:space:]\"'(>;|&=]//" | sort -u > "$TEST_DIR/absolute-paths"
+    while read -r name; do
+        [[ "$allowed" == *" $name "* ]] || fails+=" absolute-path[$name]"
+    done < "$TEST_DIR/absolute-paths"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "All command_exists tools are stubbed; absolute-path system commands are on the allowlist"
+    else
+        log_fail "Static guard check:$fails"
+    fi
+}
+
+run_containment_tests() {
+    log_section "Mock Mode Containment"
+    test_static_guards
+    test_safe_env_refuses
+    test_only_mode_detection
+    test_mock_containment
+    test_mock_setup_flags
+}
 
 # ============================================================================
 # UNATTENDED SUDO TESTS (scoped sudoers rule, unattended-sudo spec)
@@ -936,7 +1438,7 @@ run_unattended_fast() {
     PATH="$STUB_BIN:$PATH" HOME="$TEST_DIR/home" \
         MOCK_MODE='' SKIP_SUDO='' \
         skip_file_logging=1 skip_self_update=1 \
-        ./htotheizzo.sh --unattended
+        htz --unattended
 }
 
 test_sudoers_rule_text() {
@@ -1096,19 +1598,19 @@ test_sudoers_status_and_uninstall() {
     token=$(load_sudoers_helpers; sudoers_probe_token)
     rm -f "$fake"
 
-    out=$(PATH="$STUB_BIN:$PATH" HOME="$TEST_DIR/home" HTOTHEIZZO_TEST=1 HTOTHEIZZO_SUDOERS_FILE="$fake" ./htotheizzo.sh --status 2>&1)
+    out=$(PATH="$STUB_BIN:$PATH" HOME="$TEST_DIR/home" HTOTHEIZZO_TEST=1 HTOTHEIZZO_SUDOERS_FILE="$fake" htz --status 2>&1)
     [[ "$out" == *"not installed (run --install-sudoers)"* ]] || fails+=" not-installed"
 
     touch "$fake"
-    out=$(PATH="$STUB_BIN:$PATH" HOME="$TEST_DIR/home" HTOTHEIZZO_TEST=1 HTOTHEIZZO_SUDOERS_FILE="$fake" ./htotheizzo.sh --status 2>&1)
+    out=$(PATH="$STUB_BIN:$PATH" HOME="$TEST_DIR/home" HTOTHEIZZO_TEST=1 HTOTHEIZZO_SUDOERS_FILE="$fake" htz --status 2>&1)
     [[ "$out" == *"installed but outdated"* ]] || fails+=" outdated"
 
-    out=$(PATH="$STUB_BIN:$PATH" HOME="$TEST_DIR/home" STUB_SUDO_TOKEN="$token" HTOTHEIZZO_TEST=1 HTOTHEIZZO_SUDOERS_FILE="$fake" ./htotheizzo.sh --status 2>&1)
+    out=$(PATH="$STUB_BIN:$PATH" HOME="$TEST_DIR/home" STUB_SUDO_TOKEN="$token" HTOTHEIZZO_TEST=1 HTOTHEIZZO_SUDOERS_FILE="$fake" htz --status 2>&1)
     [[ "$out" == *"active (5 commands permitted)"* ]] || fails+=" active"
 
     rm -f "$fake"
     local rc
-    out=$(PATH="$STUB_BIN:$PATH" HTOTHEIZZO_TEST=1 HTOTHEIZZO_SUDOERS_FILE="$fake" ./htotheizzo.sh --uninstall-sudoers 2>&1) && rc=0 || rc=$?
+    out=$(PATH="$STUB_BIN:$PATH" HTOTHEIZZO_TEST=1 HTOTHEIZZO_SUDOERS_FILE="$fake" htz --uninstall-sudoers 2>&1) && rc=0 || rc=$?
     [[ $rc -eq 0 && "$out" == *"nothing to remove"* ]] || fails+=" uninstall-absent($rc)"
     grep -q 'sudo rm' "$STUB_CALLS" && fails+=" uninstall-called-sudo"
 
@@ -1238,7 +1740,7 @@ test_spotlight_opt_in() {
 
     : > "$STUB_CALLS"
     out=$(PATH="$STUB_BIN:$PATH" HOME="$TEST_DIR/home" skip_spotlight= spotlight_rebuild=1 run_htotheizzo_fast 2>&1) || true
-    [[ "$out" == *"MOCK: sudo mdutil -E /"* ]] || fails+=" not-rebuilt-when-requested"
+    [[ "$out" == *"[MOCK] Would run: sudo mdutil -E /"* ]] || fails+=" not-rebuilt-when-requested"
     grep -q '^sudo' "$STUB_CALLS" && fails+=" mock-reached-sudo($(tr '\n' '|' < "$STUB_CALLS"))"
 
     out=$(PATH="$STUB_BIN:$PATH" HOME="$TEST_DIR/home" skip_spotlight= spotlight_rebuild=0 run_htotheizzo_fast 2>&1) || true
@@ -1256,7 +1758,7 @@ test_help_lists_sudoers_flags() {
     log_test "Help lists the sudoers flags and the Spotlight opt-in"
 
     local output
-    output=$(./htotheizzo.sh --help 2>&1)
+    output=$(htz --help 2>&1)
     if [[ "$output" == *"--install-sudoers"* && "$output" == *"--uninstall-sudoers"* && "$output" == *"spotlight_rebuild=1"* ]]; then
         log_pass "Help documents --install-sudoers, --uninstall-sudoers, spotlight_rebuild"
     else
@@ -1557,11 +2059,16 @@ main() {
     echo "━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━"
 
     cd "$(dirname "$0")"
+    local test_only="${TEST_ONLY:-}"
     setup
 
-    # TEST_ONLY=sudo runs just the unattended-sudo tests (fast iteration)
-    if [[ "${TEST_ONLY:-}" == "sudo" ]]; then
-        run_unattended_sudo_tests
+    # TEST_ONLY=sudo runs just the unattended-sudo tests (fast iteration);
+    # TEST_ONLY=containment just the mock-mode containment tests
+    case "$test_only" in
+        sudo) run_unattended_sudo_tests ;;
+        containment) run_containment_tests ;;
+    esac
+    if [[ -n "$test_only" ]]; then
         cleanup
         print_summary && exit 0 || exit 1
     fi
@@ -1607,6 +2114,8 @@ main() {
 
     run_unattended_sudo_tests
     run_time_machine_tests
+
+    run_containment_tests
 
     cleanup
 

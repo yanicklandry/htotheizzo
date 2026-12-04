@@ -17,11 +17,12 @@ Two independent layers that share no runtime coupling:
 
 - **Structured progress events**: The script emits `PROGRESS:<label>` lines on stdout; the GUI parser reads these to drive the progress display. This is the approved pattern — do not use `simulateProgress()` for new work.
 - **Sudo keepalive**: A background `sudo -v` loop (`keep_sudo_alive()`) runs for the duration of `update()`. Do not add additional `sudo -v` calls at the top of individual updater blocks.
-- **`maybe_run()`**: Wraps commands for `MOCK_MODE` support. Use for commands that should be skippable in testing.
+- **Mock mode is a hard guarantee (`mutate`)**: `MOCK_MODE=1` (`--mock`, `--dry-run`) must never change anything on the machine. Every command that installs, upgrades, deletes, cleans, restarts, opens an app, sends a notification or writes a setting goes through `mutate <cmd> <args...>` (or `maybe_run "<string>"`, `run_with_fallback`, `_run_cleanup`, which are mock-aware too). Under mock they log `[MOCK] Would run: ...` and return 0; with mock off, `mutate "$@"` runs exactly the same command. Read-only probes (`--version`, `brew outdated`, `docker info`, `git rev-parse`) are called directly. In mock mode `sudo`, `open`, `osascript` and `killall` are also shadowed as a second line of defense, file logging and log rotation are off, and the setup flags (`--install-launchd`, `--install-sudoers`, ...) only log, wherever `--mock` appears on the command line. A new mutating command without `mutate` fails `test_mock_containment` in `test.sh`, provided its tool is in test.sh's `STUB_TOOLS` (`test_static_guards` fails if a tool gated with `command_exists`, `_dev_tool_present` or `command -v` has no stub) and it is called through `PATH`: never call a tool by absolute path (`/usr/bin`, `/opt/homebrew`, `/usr/local`, `/Applications`, ...) outside `sudo` (`test_static_guards` checks an allowlist).
 - **`command_exists()`**: Always gate on this before invoking a tool. Absence of a tool is silent skip, not an error.
 - **`MAS_NO_AUTO_INDEX=1`**: Set before `mas upgrade` to suppress the auto-index warning.
-- **`only_<name>=1` mode**: Complement to `skip_<name>=1`. When any `only_*` var is set, `command_exists` silently skips everything not listed. Implemented via `_only_mode_active()` + `only_${name}` var check. Use for targeted runs (e.g. `only_brew=1 only_npm=1`).
-- **`SKIP_SUDO=1`**: Disables the `keep_sudo_alive()` loop for non-interactive/test environments. Set alongside `MOCK_MODE=1` when running `test.sh`.
+- **`only_<name>=1` mode**: Complement to `skip_<name>=1`. When any `only_*` var is set, `command_exists` silently skips everything not listed. Implemented via `_only_mode_active()` (loops over exported names with `compgen -e`; never `env | grep -q`, which can fail under `pipefail` when grep quits early) + `only_${name}` var check. Use for targeted runs (e.g. `only_brew=1 only_npm=1`).
+- **`SKIP_SUDO=1`**: Disables the `keep_sudo_alive()` loop for non-interactive/test environments. `test.sh` sets what it needs itself: run it with no variables.
+- **`test.sh` is safe by construction**: it builds its own fake `HOME` and a `PATH` made only of recording stubs (brew, npm, docker, sudo, open, osascript, softwareupdate, git, defaults, ...) and a short list of plain utilities, with no `/usr/bin`, `/bin` or Homebrew dir, and refuses to run otherwise (`assert_safe_env`). Every run of `htotheizzo.sh` goes through `htz`, which checks again and refuses a real (non-mock) run unless it is limited with `only_<name>=1` or is `--help`, `--status` or `--uninstall-sudoers` (stubs only). It also clears exported bash functions and variables such as `GIT_DIR` and `BASH_ENV` that could get around the stubs. Never run `htotheizzo.sh` itself in a test or agent session outside mock mode; for extra safety run the suite under `sandbox-exec` with a profile that denies writes outside a temp dir and all network.
 - **Sparkle app discovery**: `update_sparkle_apps()` does a two-pass filesystem-only scan (`defaults read <app>/Contents/Info SUFeedURL`) before any network calls, so discovered apps are logged up front. Do not gate this section on `command_exists` — there's no local binary to check; gate on `should_run sparkle` and the antares updater's executable bit instead.
 - **`should_run <name>`**: Preferred gating helper over ad-hoc `skip_<name>`/`only_<name>` checks inline — wraps both modes in one call (used by the sparkle and disk_maintenance sections).
 - **Preflight check pattern**: `check_disk_space`, `check_network`, `check_uptime`, `check_battery` each gate on their own `skip_<check>_check=1` var, log warnings, and always `return 0` — a failed/skipped check never aborts the run. Follow this shape for new advisory checks.
@@ -54,14 +55,17 @@ Two independent layers that share no runtime coupling:
 # Run script directly
 ./htotheizzo.sh
 
-# Run in mock mode (no real changes)
-MOCK_MODE=1 ./htotheizzo.sh
+# Run in mock mode (no real changes: every mutating step only logs [MOCK])
+./htotheizzo.sh --mock
 
 # Launch GUI (dev mode)
 cd gui && npm start
 
-# Run test suite
+# Run test suite (no variables: it sets up its own stub PATH and fake HOME)
 ./test.sh
+TEST_ONLY=containment ./test.sh   # only the mock-mode containment tests
+TEST_ONLY=sudo ./test.sh          # only the unattended-sudo tests
+TEST_KEEP=1 ./test.sh             # keep the temp test dir for debugging
 ```
 
 ---
