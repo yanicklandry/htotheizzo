@@ -1433,6 +1433,7 @@ update_gsd() {
     log "Skipped gsd"
     return 0
   fi
+  _only_mode_active && [[ -z "${only_gsd:-}" ]] && return 0
 
   if ! command -v claude &>/dev/null; then
     return 0
@@ -1968,11 +1969,39 @@ update_sparkle_apps() {
 
   # Apps already kept current by `brew upgrade --cask` (ran earlier in this script)
   # don't need a second, failure-prone update path through their Sparkle feed.
-  local _cask_app_paths=""
+  # A brew failure here must not end the run (set -e): warn and go on without
+  # the filter.
+  local _cask_app_paths="" _casks="" _cask_info=""
   if command_exists brew; then
-    _cask_app_paths=$(HOMEBREW_NO_AUTO_UPDATE=1 brew info --cask --json=v2 $(brew list --cask 2>/dev/null) 2>/dev/null \
-      | grep -oE '"target"[[:space:]]*:[[:space:]]*"[^"]+\.app"' \
-      | sed -E 's/.*"target"[[:space:]]*:[[:space:]]*"//; s/"$//')
+    if ! _casks=$(brew list --cask 2>/dev/null); then
+      log "Warning: brew list --cask failed, so Homebrew cask apps are not skipped by the Sparkle update this run"
+      _casks=""
+    fi
+    # Never call brew info without a name: it then describes every cask there
+    # is, and all their apps would count as installed by brew.
+    if [[ -n "$_casks" ]]; then
+      # shellcheck disable=SC2086  # one argument per cask name
+      if ! _cask_info=$(HOMEBREW_NO_AUTO_UPDATE=1 brew info --cask --json=v2 $_casks 2>/dev/null); then
+        # One unavailable cask fails the whole call: ask one cask at a time
+        log "brew info failed for the cask list; asking one cask at a time"
+        local _cask _one _failed="" _why=""
+        _cask_info=""
+        for _cask in $_casks; do
+          if _one=$(HOMEBREW_NO_AUTO_UPDATE=1 brew info --cask --json=v2 "$_cask" 2>&1); then
+            _cask_info+="$_one"$'\n'
+          else
+            _failed+="${_failed:+, }$_cask"
+            [[ -n "$_why" ]] || _why=$(grep -m1 '^Error' <<< "$_one" || true)
+          fi
+        done
+        if [[ -n "$_failed" ]]; then
+          log "Warning: brew info failed for cask(s) $_failed: their apps are not skipped by the Sparkle update this run${_why:+ ($_why)}"
+        fi
+      fi
+      # No match is fine: not every cask installs an app
+      _cask_app_paths=$(grep -oE '"target"[[:space:]]*:[[:space:]]*"[^"]+\.app"' <<< "$_cask_info" \
+        | sed -E 's/.*"target"[[:space:]]*:[[:space:]]*"//; s/"$//' || true)
+    fi
   fi
 
   # Apps antares has been told to ignore (bin/updates-ignore.sh) — e.g. one pinned
