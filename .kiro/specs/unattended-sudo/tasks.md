@@ -93,15 +93,16 @@
   - Done when: `htotheizzo.sh --help` shows the new lines and the README and steering sections exist
   - _Requirements: 6.3, 7.1, 7.2, 7.3_
 
-- [ ] 5. Validation
+- [x] 5. Validation
 - [x] 5.1 Full regression and portability check
   - Run the complete test suite and a syntax check under macOS's bundled bash 3.2 and under bash 5
   - Done when: all tests pass under both and no bash-4-only constructs were introduced
   - _Requirements: 1.5, 3.3, 4.1, 4.3_
 
-- [ ] 5.2 Real-machine verification (requires the user's one-time authentication)
+- [x] 5.2 Real-machine verification (requires the user's one-time authentication)
   - Run the install option (one Touch ID or password); confirm `--status` shows active with 5 commands; confirm `/etc/sudoers.d/htotheizzo` is `-r--r-----` owned by root:wheel with no leftover backup
   - Trigger the launchd agent once and confirm the log shows the five permitted steps ran with no prompt and only non-permitted steps were skipped and counted
   - Run uninstall and confirm status shows not installed, then reinstall if the user wants to keep it
   - Done when: the user has confirmed each step's output (implementation pauses here for the user)
+  - Verified 2026-11-14: launchd kickstart run did all 5 sudo steps as root, 0 sudo skips (was 8).
   - _Requirements: 1.4, 1.7, 1.9, 2.1, 2.3, 3.1, 3.3_
