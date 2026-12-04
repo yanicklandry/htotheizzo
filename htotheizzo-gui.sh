@@ -47,8 +47,11 @@ log "Starting htotheizzo GUI..."
 # makes the Dock show a single htotheizzo icon. Going through npm would start
 # Electron as a child process, which gets a second icon of its own.
 # Do not set LSUIElement in the app bundle: it would hide that single icon.
-if [[ "$OSTYPE" == darwin* ]] && [ -f node_modules/electron/path.txt ]; then
-    ELECTRON_BIN="node_modules/electron/dist/$(< node_modules/electron/path.txt)"
+# Keep the arguments in sync with the "start" and "dev" scripts in package.json.
+# ELECTRON_OVERRIDE_DIST_PATH is resolved by npm's electron wrapper, so use that.
+if [[ "$OSTYPE" == darwin* ]] && [ -z "${ELECTRON_OVERRIDE_DIST_PATH:-}" ] &&
+    [ -f node_modules/electron/path.txt ]; then
+    ELECTRON_BIN="$GUI_DIR/node_modules/electron/dist/$(< node_modules/electron/path.txt)"
     if [ -f "$ELECTRON_BIN" ] && [ -x "$ELECTRON_BIN" ]; then
         if [ "${1:-}" = "--dev" ]; then
             exec "$ELECTRON_BIN" . --dev
