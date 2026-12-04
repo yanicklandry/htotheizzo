@@ -1190,6 +1190,8 @@ case "$*" in
       echo "Error: Cask 'gone' is unavailable" >&2
       exit 1
     fi
+    # A cask without an app: results must add up, not replace each other
+    if [[ "$*" == *" --json=v2 plain" ]]; then echo '{}'; exit 0; fi
     printf '%s\n' "${STUB_INFO:-}" ;;
 esac
 exit 0
@@ -1218,7 +1220,7 @@ test_sparkle_cask_probe() {
             info-fails)       settings=("STUB_CASKS=one two" STUB_INFO_FAILS=1) ;;
             list-fails)       settings=(STUB_LIST_FAILS=1 "STUB_CATALOG=$target") ;;
             cask-app)         settings=("STUB_CASKS=caskapp other" "STUB_INFO=$target") ;;
-            one-bad-cask)     settings=("STUB_CASKS=gone caskapp" "STUB_INFO=$target") ;;
+            one-bad-cask)     settings=("STUB_CASKS=gone caskapp plain" "STUB_INFO=$target") ;;
         esac
         out=$(
             export "${settings[@]}"
@@ -1238,7 +1240,7 @@ test_sparkle_cask_probe() {
         fi
         case "$label" in
             info-fails) [[ "$out" == *"  1. Warning: brew info failed for cask(s) one, two:"* ]] || fails+=" $label:no-warning" ;;
-            one-bad-cask) [[ "$out" == *"  1. Warning: brew info failed for cask(s) gone:"* ]] || fails+=" $label:no-warning" ;;
+            one-bad-cask) [[ "$out" == *"  1. Warning: brew info failed for cask(s) gone:"*"(Error: Cask 'gone' is unavailable)"* ]] || fails+=" $label:no-warning" ;;
             list-fails) [[ "$out" == *"  1. Warning: brew list --cask failed"* ]] || fails+=" $label:no-warning" ;;
             *) [[ "$out" == *"Warning: brew "* ]] && fails+=" $label:warned" ;;
         esac

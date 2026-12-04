@@ -1984,17 +1984,18 @@ update_sparkle_apps() {
       if ! _cask_info=$(HOMEBREW_NO_AUTO_UPDATE=1 brew info --cask --json=v2 $_casks 2>/dev/null); then
         # One unavailable cask fails the whole call: ask one cask at a time
         log "brew info failed for the cask list; asking one cask at a time"
-        local _cask _one _failed=""
+        local _cask _one _failed="" _why=""
         _cask_info=""
         for _cask in $_casks; do
-          if _one=$(HOMEBREW_NO_AUTO_UPDATE=1 brew info --cask --json=v2 "$_cask" 2>/dev/null); then
+          if _one=$(HOMEBREW_NO_AUTO_UPDATE=1 brew info --cask --json=v2 "$_cask" 2>&1); then
             _cask_info+="$_one"$'\n'
           else
             _failed+="${_failed:+, }$_cask"
+            [[ -n "$_why" ]] || _why=$(grep -m1 '^Error' <<< "$_one" || true)
           fi
         done
         if [[ -n "$_failed" ]]; then
-          log "Warning: brew info failed for cask(s) $_failed: their apps are not skipped by the Sparkle update this run"
+          log "Warning: brew info failed for cask(s) $_failed: their apps are not skipped by the Sparkle update this run${_why:+ ($_why)}"
         fi
       fi
       # No match is fine: not every cask installs an app
