@@ -552,7 +552,7 @@ test_timeout_functionality() {
     log_test "Timeout mechanism works"
 
     if ! command -v gtimeout >/dev/null 2>&1 && ! command -v timeout >/dev/null 2>&1; then
-        log_skip "Timeout mechanism: no timeout command available"
+        log_skip "Timeout mechanism: no timeout command on the test PATH"
         return
     fi
 
@@ -589,7 +589,7 @@ test_timeout_skip_visible() {
         print_summary
     ) || fails+=" exit=$?"
     plain=$(strip_ansi <<< "$out")
-    [[ "$plain" == *"[SKIP] Timeout mechanism: no timeout command available"* ]] || fails+=" no-skip-line"
+    [[ "$plain" == *"[SKIP] Timeout mechanism: no timeout command on the test PATH"* ]] || fails+=" no-skip-line"
     [[ "$plain" == *"Tests Skipped: 1"* ]] || fails+=" no-skip-count"
     [[ "$plain" == *"Tests Passed: 0"* && "$plain" == *"Tests Failed: 0"* ]] || fails+=" counted-as-pass-or-fail"
     [[ "$plain" == *"All tests passed! (1 skipped)"* ]] || fails+=" verdict-hides-skip"
@@ -1173,7 +1173,8 @@ test_sparkle_regression() {
 #   STUB_INFO        JSON "brew info --cask --json=v2 <names>" prints
 #   STUB_CATALOG     what it prints with no names (real brew: every cask)
 #   STUB_LIST_FAILS  "brew list --cask" exits 1
-#   STUB_INFO_FAILS  "brew info" prints an Error line and exits 1
+#   STUB_INFO_FAILS  every "brew info" with names exits 1
+# A cask named "gone" is unavailable: any "brew info" naming it exits 1.
 make_cask_brew_stub() {  # bin_dir
     mkdir -p "$1"
     cat > "$1/brew" <<'STUB'
@@ -1185,7 +1186,7 @@ case "$*" in
   "info --cask --json=v2")
     [[ -n "${STUB_CATALOG:-}" ]] && printf '%s\n' "$STUB_CATALOG" ;;
   "info --cask --json=v2 "*)
-    if [[ -n "${STUB_INFO_FAILS:-}" ]]; then
+    if [[ -n "${STUB_INFO_FAILS:-}" || " $* " == *" gone "* ]]; then
       echo "Error: Cask 'gone' is unavailable" >&2
       exit 1
     fi
@@ -1209,14 +1210,15 @@ test_sparkle_cask_probe() {
 
     # Each case is a label followed by the stub settings
     local -a settings
-    for label in no-casks no-casks-catalog font-casks info-fails list-fails cask-app; do
+    for label in no-casks no-casks-catalog font-casks info-fails list-fails cask-app one-bad-cask; do
         case "$label" in
             no-casks)         settings=(STUB_CASKS=) ;;
             no-casks-catalog) settings=(STUB_CASKS= "STUB_CATALOG=$target") ;;
             font-casks)       settings=(STUB_CASKS=font-x 'STUB_INFO={"font": ["x.ttf"]}') ;;
-            info-fails)       settings=(STUB_CASKS=gone STUB_INFO_FAILS=1) ;;
+            info-fails)       settings=("STUB_CASKS=one two" STUB_INFO_FAILS=1) ;;
             list-fails)       settings=(STUB_LIST_FAILS=1 "STUB_CATALOG=$target") ;;
             cask-app)         settings=("STUB_CASKS=caskapp other" "STUB_INFO=$target") ;;
+            one-bad-cask)     settings=("STUB_CASKS=gone caskapp" "STUB_INFO=$target") ;;
         esac
         out=$(
             export "${settings[@]}"
@@ -1228,14 +1230,15 @@ test_sparkle_cask_probe() {
 
         [[ $rc -eq 0 ]] || fails+=" $label:exit=$rc"
         [[ "$out" == *"Updates completed"* || "$out" == *"All updates completed"* ]] || fails+=" $label:no-summary"
-        if [[ "$label" == cask-app ]]; then
+        if [[ "$label" == cask-app || "$label" == one-bad-cask ]]; then
             [[ "$out" == *"already kept current by Homebrew cask: CaskApp"* ]] || fails+=" $label:not-skipped"
             [[ "$out" == *"$updated"* ]] && fails+=" $label:updated-twice"
         else
             [[ "$out" == *"$updated"* ]] || fails+=" $label:not-updated"
         fi
         case "$label" in
-            info-fails) [[ "$out" == *"  1. Warning: brew info failed"*"Cask 'gone' is unavailable"* ]] || fails+=" $label:no-warning" ;;
+            info-fails) [[ "$out" == *"  1. Warning: brew info failed for cask(s) one, two:"* ]] || fails+=" $label:no-warning" ;;
+            one-bad-cask) [[ "$out" == *"  1. Warning: brew info failed for cask(s) gone:"* ]] || fails+=" $label:no-warning" ;;
             list-fails) [[ "$out" == *"  1. Warning: brew list --cask failed"* ]] || fails+=" $label:no-warning" ;;
             *) [[ "$out" == *"Warning: brew "* ]] && fails+=" $label:warned" ;;
         esac
@@ -1244,7 +1247,7 @@ test_sparkle_cask_probe() {
     rm -rf "$fixture_dir"
 
     if [[ -z "$fails" ]]; then
-        log_pass "Run goes on in every case; only a real cask app is skipped; brew failures warn"
+        log_pass "Run goes on in every case; a bad cask keeps the others filtered; brew failures warn"
     else
         log_fail "Sparkle cask probe:$fails"
     fi
@@ -2169,6 +2172,10 @@ test_tm_old_backup_warns() {
     day30=$(date -v-30d +%Y-%m-%d)
 
     mkdir -p "$vol/Backups.backupdb/mac/$day8-000000"
+    # A second ticks between the two date calls of the age computation
+    # shellcheck disable=SC2016  # $1 and $@ belong to the stub
+    printf '#!/bin/bash\ncase "$1" in -*jf) sleep 1.1 ;; esac\nexec /bin/date "$@"\n' > "$TM_DIR/bin/date"
+    chmod +x "$TM_DIR/bin/date"
     out=$(TM_BACKUP_VOLUME="$vol" STUB_TM_DEST="Mount Point   : $vol\n" run_tm_fixture) || fails+=" exit=$?"
     local expected="  1. Warning: Time Machine: 1 issue(s) (Last backup was 8 days ago ($day8). Connect your drive more often.)"
     [[ "$(tm_summary_entries "$out")" == "$expected" ]] || fails+=" old[$(tm_summary_entries "$out")]"

@@ -1972,24 +1972,34 @@ update_sparkle_apps() {
   # A brew failure here must not end the run (set -e): warn and go on without
   # the filter.
   local _cask_app_paths="" _casks="" _cask_info=""
-  local _no_filter="so Homebrew cask apps are not skipped by the Sparkle update this run"
   if command_exists brew; then
     if ! _casks=$(brew list --cask 2>/dev/null); then
-      log "Warning: brew list --cask failed, $_no_filter"
+      log "Warning: brew list --cask failed, so Homebrew cask apps are not skipped by the Sparkle update this run"
       _casks=""
     fi
     # Never call brew info without a name: it then describes every cask there
     # is, and all their apps would count as installed by brew.
     if [[ -n "$_casks" ]]; then
       # shellcheck disable=SC2086  # one argument per cask name
-      if _cask_info=$(HOMEBREW_NO_AUTO_UPDATE=1 brew info --cask --json=v2 $_casks 2>&1); then
-        # No match is fine: not every cask installs an app
-        _cask_app_paths=$(grep -oE '"target"[[:space:]]*:[[:space:]]*"[^"]+\.app"' <<< "$_cask_info" \
-          | sed -E 's/.*"target"[[:space:]]*:[[:space:]]*"//; s/"$//' || true)
-      else
-        local _cask_error; _cask_error=$(grep -m1 '^Error' <<< "$_cask_info" || true)
-        log "Warning: brew info failed, $_no_filter${_cask_error:+ ($_cask_error)}"
+      if ! _cask_info=$(HOMEBREW_NO_AUTO_UPDATE=1 brew info --cask --json=v2 $_casks 2>/dev/null); then
+        # One unavailable cask fails the whole call: ask one cask at a time
+        log "brew info failed for the cask list; asking one cask at a time"
+        local _cask _one _failed=""
+        _cask_info=""
+        for _cask in $_casks; do
+          if _one=$(HOMEBREW_NO_AUTO_UPDATE=1 brew info --cask --json=v2 "$_cask" 2>/dev/null); then
+            _cask_info+="$_one"$'\n'
+          else
+            _failed+="${_failed:+, }$_cask"
+          fi
+        done
+        if [[ -n "$_failed" ]]; then
+          log "Warning: brew info failed for cask(s) $_failed: their apps are not skipped by the Sparkle update this run"
+        fi
       fi
+      # No match is fine: not every cask installs an app
+      _cask_app_paths=$(grep -oE '"target"[[:space:]]*:[[:space:]]*"[^"]+\.app"' <<< "$_cask_info" \
+        | sed -E 's/.*"target"[[:space:]]*:[[:space:]]*"//; s/"$//' || true)
     fi
   fi
 

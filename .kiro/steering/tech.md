@@ -46,7 +46,7 @@ Two independent layers that share no runtime coupling:
 ## Development Environment
 
 ### Required Tools
-- Bash 3.2: the scripts run under macOS's bundled `/bin/bash`, so no associative arrays, `${var,,}` or `mapfile`. A newer Bash is not required.
+- Bash 3.2 compatible code, no newer Bash required: `htotheizzo.sh` runs under macOS's bundled `/bin/bash` (its shebang), so no associative arrays, `${var,,}` or `mapfile`. The `time-machine/` scripts run under whichever `bash` is first on `PATH`, which can be 3.2 too.
 - Node.js 18+ and npm (for GUI development)
 - Electron (installed via `npm install` in `gui/`)
 
