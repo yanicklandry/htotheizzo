@@ -1,10 +1,12 @@
 #!/usr/bin/env bash
 # Time Machine doctor: checks your backup health and reports issues.
 # Run as: bash doctor.sh   (no sudo needed for most checks)
+# Exits 1 when there is at least one [fail]; htotheizzo.sh puts those lines in
+# its end-of-run summary. A drive that is not plugged in is only [info].
 
 set -uo pipefail
 
-BACKUP_VOLUME="/Volumes/Backup"
+BACKUP_VOLUME="${TM_BACKUP_VOLUME:-/Volumes/Backup}"  # override is for tests
 WARN_FREE_GB=50      # warn if Backup volume has less than this free
 WARN_DAYS_SINCE=7    # warn if last backup is older than this many days
 
@@ -28,7 +30,7 @@ echo -e "\n${BOLD}Drive${NC}"
 if [[ -d "$BACKUP_VOLUME" ]]; then
     pass "Backup volume mounted at $BACKUP_VOLUME"
 else
-    fail "Backup volume not found at $BACKUP_VOLUME (drive not plugged in?)"
+    info "Backup volume not found at $BACKUP_VOLUME (drive not plugged in?)"
 fi
 
 # ── 2. Disk space ────────────────────────────────────────────────────────────
@@ -52,18 +54,30 @@ fi
 # ── 3. Time Machine destination ──────────────────────────────────────────────
 echo -e "\n${BOLD}Time Machine destination${NC}"
 TM_DEST=$(tmutil destinationinfo 2>/dev/null | grep "Mount Point" | awk -F': ' '{print $2}' || true)
-if [[ -z "$TM_DEST" ]]; then
-    TM_NAME=$(tmutil destinationinfo 2>/dev/null | grep "^Name" | head -1 | awk -F': ' '{print $2}' || true)
-    if [[ "$TM_NAME" == "Macintosh HD" ]]; then
+# Captured: grep -q on a live pipe can fail under pipefail
+TM_INFO=$(tmutil destinationinfo 2>&1 || true)
+TM_NAMES=$(awk -F': ' '/^Name/ {print $2}' <<< "$TM_INFO")
+if grep -q "No destinations configured" <<< "$TM_INFO"; then
+    fail "No Time Machine destination configured. Run: sudo tmutil setdestination $BACKUP_VOLUME"
+elif [[ -z "$TM_DEST" ]]; then
+    # Nothing mounted: only a destination named like the backup volume is fine
+    if grep -qxF "${BACKUP_VOLUME##*/}" <<< "$TM_NAMES"; then
+        info "Destination: ${BACKUP_VOLUME##*/}"
+    elif grep -qxF "Macintosh HD" <<< "$TM_NAMES"; then
         fail "Destination is local 'Macintosh HD' snapshot, not the external drive. Run: sudo tmutil setdestination $BACKUP_VOLUME"
+    elif [[ -n "$TM_NAMES" ]]; then
+        fail "Destination is '${TM_NAMES//$'\n'/, }', not $BACKUP_VOLUME"
     else
-        info "Destination: ${TM_NAME:-unknown}"
+        info "Destination: unknown"
     fi
 else
-    if [[ "$TM_DEST" == "$BACKUP_VOLUME"* ]]; then
+    # One line per mounted destination: any of them may be the backup volume
+    if grep -qxF "$BACKUP_VOLUME" <<< "$TM_DEST"; then
         pass "Destination points to $BACKUP_VOLUME"
+    elif [[ ! -d "$BACKUP_VOLUME" ]] && grep -qxF "${BACKUP_VOLUME##*/}" <<< "$TM_NAMES"; then
+        info "Destination ${BACKUP_VOLUME##*/} is configured; its drive is not plugged in."
     else
-        warn "Destination is '$TM_DEST', not $BACKUP_VOLUME"
+        fail "Destination is '${TM_DEST//$'\n'/, }', not $BACKUP_VOLUME"
     fi
 fi
 
@@ -75,7 +89,13 @@ if [[ -d "$BACKUP_VOLUME/Backups.backupdb" ]]; then
         ! -name '*.inProgress' 2>/dev/null | sort | tail -1)
 fi
 
-if [[ -z "$LATEST" ]]; then
+if [[ ! -d "$BACKUP_VOLUME" ]]; then
+    info "Drive not plugged in: last backup not checked."
+elif [[ -z "$LATEST" ]] && ! find "$BACKUP_VOLUME/Backups.backupdb" -maxdepth 2 >/dev/null 2>&1; then
+    # APFS backup volumes have no Backups.backupdb, and without Full Disk Access
+    # it can't be read: neither proves the backup is missing.
+    warn "Could not check the last backup: no readable Backups.backupdb on $BACKUP_VOLUME"
+elif [[ -z "$LATEST" ]]; then
     fail "No completed backup found on $BACKUP_VOLUME"
 else
     SNAP=$(basename "$LATEST")
@@ -148,7 +168,9 @@ done
 # ── summary ──────────────────────────────────────────────────────────────────
 echo ""
 echo "────────────────────────────────────────────"
-if (( ISSUES == 0 && WARNINGS == 0 )); then
+if (( ISSUES == 0 && WARNINGS == 0 )) && [[ ! -d "$BACKUP_VOLUME" ]]; then
+    echo -e "${CYAN}No issues found; drive not plugged in, so space and backups were not checked.${NC}"
+elif (( ISSUES == 0 && WARNINGS == 0 )); then
     echo -e "${GREEN}All checks passed.${NC}"
 elif (( ISSUES == 0 )); then
     echo -e "${YELLOW}${WARNINGS} warning(s), no critical issues.${NC}"
@@ -156,3 +178,5 @@ else
     echo -e "${RED}${ISSUES} issue(s), ${WARNINGS} warning(s). Review above.${NC}"
 fi
 echo ""
+
+exit $(( ISSUES > 0 ? 1 : 0 ))
