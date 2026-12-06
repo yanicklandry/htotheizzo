@@ -83,24 +83,78 @@ fi
 
 # ── 4. Last backup date ──────────────────────────────────────────────────────
 echo -e "\n${BOLD}Last backup${NC}"
-LATEST=""
-if [[ -d "$BACKUP_VOLUME/Backups.backupdb" ]]; then
-    # Newest by snapshot name: sorting whole paths would pick the machine
-    # folder that sorts last, even when its backups are the old ones
-    LATEST=$(find "$BACKUP_VOLUME/Backups.backupdb" -maxdepth 2 -type d -name '????-??-??-??????' \
-        ! -name '*.inProgress' 2>/dev/null | awk -F/ '{print $NF "/" $0}' | sort | tail -1 | cut -d/ -f2-)
+BACKUPDB="$BACKUP_VOLUME/Backups.backupdb"
+SNAP_RE='^[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9]{6}$'
+
+# Snapshot names (YYYY-MM-DD-HHMMSS, APFS adds .backup) found in tmutil output,
+# newest last. Any path component counts, so both layouts are understood.
+snapshot_names() {
+    tr '/' '\n' | sed 's/\.backup$//' | grep -E "$SNAP_RE" | sort
+}
+
+# Newest completed snapshot of this Mac according to tmutil, which reads the
+# configured destination. Prints nothing when tmutil errors or has no answer
+# (destination not mounted, no Full Disk Access).
+tmutil_latest_snapshot() {
+    local out name
+    out=$(tmutil latestbackup 2>/dev/null) || out=""
+    name=$(snapshot_names <<< "$out" | tail -1)
+    if [[ -z "$name" ]]; then
+        out=$(tmutil listbackups 2>/dev/null) || out=""
+        name=$(snapshot_names <<< "$out" | tail -1)
+    fi
+    echo "$name"
+}
+
+# This Mac's folder in Backups.backupdb. A drive shared by several Macs has one
+# folder each, and another Mac's newer backup must not hide this Mac's old one.
+# Prints nothing when it can't be told (the caller then looks at every folder).
+machine_folder() {
+    local dir
+    dir=$(tmutil machinedirectory 2>/dev/null) || dir=""
+    dir="${dir%/}"
+    # Only a folder of the checked volume counts: tmutil reports the destination
+    if [[ -n "$dir" && "$(dirname "$dir")" == "$BACKUPDB" && -d "$dir" ]]; then
+        echo "$dir"
+        return 0
+    fi
+    dir=$(scutil --get ComputerName 2>/dev/null) || dir=""
+    if [[ -n "$dir" && -d "$BACKUPDB/$dir" ]]; then
+        echo "$BACKUPDB/$dir"
+    fi
+}
+
+SNAP=""
+MACHINE_DIR=""
+CHECKABLE=1   # 0 when the last backup can't be told either way
+if [[ -d "$BACKUP_VOLUME" ]]; then
+    if [[ -d "$BACKUPDB" ]] && find "$BACKUPDB" -maxdepth 2 >/dev/null 2>&1; then
+        MACHINE_DIR=$(machine_folder)
+        if [[ -n "$MACHINE_DIR" ]]; then
+            SNAP=$(find "$MACHINE_DIR" -maxdepth 1 -type d -name '????-??-??-??????' 2>/dev/null \
+                | awk -F/ '{print $NF}' | sort | tail -1)
+        else
+            # Newest by snapshot name: sorting whole paths would pick the machine
+            # folder that sorts last, even when its backups are the old ones
+            SNAP=$(find "$BACKUPDB" -maxdepth 2 -type d -name '????-??-??-??????' \
+                ! -name '*.inProgress' 2>/dev/null | awk -F/ '{print $NF}' | sort | tail -1)
+        fi
+    else
+        # APFS backup volumes have no Backups.backupdb, and without Full Disk
+        # Access it can't be read: ask tmutil, and if it can't tell either,
+        # neither proves the backup is missing.
+        SNAP=$(tmutil_latest_snapshot)
+        [[ -n "$SNAP" ]] || CHECKABLE=0
+    fi
 fi
 
 if [[ ! -d "$BACKUP_VOLUME" ]]; then
     info "Drive not plugged in: last backup not checked."
-elif [[ -z "$LATEST" ]] && ! find "$BACKUP_VOLUME/Backups.backupdb" -maxdepth 2 >/dev/null 2>&1; then
-    # APFS backup volumes have no Backups.backupdb, and without Full Disk Access
-    # it can't be read: neither proves the backup is missing.
-    warn "Could not check the last backup: no readable Backups.backupdb on $BACKUP_VOLUME"
-elif [[ -z "$LATEST" ]]; then
-    fail "No completed backup found on $BACKUP_VOLUME"
+elif (( ! CHECKABLE )); then
+    warn "Could not check the last backup: no readable Backups.backupdb on $BACKUP_VOLUME and tmutil gave no latest backup"
+elif [[ -z "$SNAP" ]]; then
+    fail "No completed backup found on $BACKUP_VOLUME${MACHINE_DIR:+ for this Mac}"
 else
-    SNAP=$(basename "$LATEST")
     SNAP_DATE="${SNAP:0:4}-${SNAP:5:2}-${SNAP:8:2}"
     TODAY=$(date +%Y-%m-%d)
     # Noon UTC on both sides gives whole days. Without a time, date fills in
@@ -113,10 +167,12 @@ else
         pass "Last backup: $SNAP_DATE ($DAYS days ago)"
     fi
 
-    # check for stuck inProgress
-    STUCK=$(find "$BACKUP_VOLUME/Backups.backupdb" -maxdepth 2 -type d -name '*.inProgress' 2>/dev/null | head -1)
-    if [[ -n "$STUCK" ]]; then
-        warn "Stuck in-progress backup found: $(basename "$STUCK"). Delete it if it is old."
+    # check for stuck inProgress (this Mac's folder when known)
+    if [[ -d "$BACKUPDB" ]]; then
+        STUCK=$(find "${MACHINE_DIR:-$BACKUPDB}" -maxdepth 2 -type d -name '*.inProgress' 2>/dev/null | head -1)
+        if [[ -n "$STUCK" ]]; then
+            warn "Stuck in-progress backup found: $(basename "$STUCK"). Delete it if it is old."
+        fi
     fi
 fi
 
