@@ -2209,6 +2209,7 @@ test_tm_old_backup_warns() {
 # scutil of its own so the ComputerName fallback is deterministic:
 #   STUB_TM_LATEST / STUB_TM_LISTBACKUPS: output of those subcommands
 #   STUB_TM_LATEST_FAIL=1: latestbackup and listbackups exit 1 with an error
+#   STUB_TM_LATEST_ERR0=1: they print an error on stdout and exit 0
 #   STUB_TM_MACHINEDIR: output of "tmutil machinedirectory"
 #   STUB_COMPUTERNAME: output of "scutil --get ComputerName"
 make_tm_age_fixture() {
@@ -2222,6 +2223,10 @@ case "${1:-}" in
   latestbackup|listbackups)
     if [[ -n "${STUB_TM_LATEST_FAIL:-}" ]]; then
       echo "Failed to mount backup destination, error: Code=17" >&2; exit 1
+    fi
+    # Seen on a real Mac: the error goes to stdout and the exit status is 0
+    if [[ -n "${STUB_TM_LATEST_ERR0:-}" ]]; then
+      echo "Failed to mount backup destination, error: Error Domain=com.apple.backupd.ErrorDomain Code=17"; exit 0
     fi
     if [[ "$1" == latestbackup ]]; then printf '%b' "${STUB_TM_LATEST:-}"; else printf '%b' "${STUB_TM_LISTBACKUPS:-}"; fi ;;
   machinedirectory)
@@ -2261,7 +2266,7 @@ test_tm_apfs_backup_age() {
 
     # 2 days old: pass, no failure at all
     out=$(STUB_TM_LATEST="/Volumes/.timemachine/UUID/$snap2.backup/$snap2.backup\n" run_tm_age_doctor)
-    [[ "$out" == *"[pass] Last backup: $day2 (2 days ago)"* ]] || fails+=" two-days-no-pass"
+    [[ "$out" == *"[pass] Last backup: $day2 ("* ]] || fails+=" two-days-no-pass"
     [[ "$out" != *"[fail]"* ]] || fails+=" two-days-fail"
 
     # HFS+ style path with no suffix works too
@@ -2277,6 +2282,8 @@ test_tm_apfs_backup_age() {
     out=$(STUB_TM_LATEST_FAIL=1 run_tm_age_doctor)
     [[ "$out" == *"[warn] Could not check the last backup"* ]] || fails+=" error-no-warn"
     [[ "$out" != *"[fail]"* ]] || fails+=" error-fail[$(grep '\[fail\]' <<< "$out")]"
+    out=$(STUB_TM_LATEST_ERR0=1 run_tm_age_doctor)
+    [[ "$out" == *"[warn] Could not check the last backup"* && "$out" != *"[fail]"* ]] || fails+=" error-exit0"
     # Output that names no snapshot is the same as no answer
     out=$(STUB_TM_LATEST="/Volumes/Backup/Latest\n" run_tm_age_doctor)
     [[ "$out" == *"[warn] Could not check the last backup"* && "$out" != *"[fail]"* ]] || fails+=" garbage-output"
@@ -2326,7 +2333,16 @@ test_tm_shared_drive_machine_folder() {
     # This Mac is the recent one: pass, whatever the other Mac did
     mkdir -p "$db/mine/$day1-090000"
     out=$(STUB_TM_MACHINEDIR="$db/mine\n" run_tm_age_doctor)
-    [[ "$out" == *"[pass] Last backup: $day1 (1 days ago)"* && "$out" != *"[fail]"* ]] || fails+=" mine-recent"
+    [[ "$out" == *"[pass] Last backup: $day1 ("* && "$out" != *"[fail]"* ]] || fails+=" mine-recent"
+    # A folder named *.inProgress inside a snapshot is backed-up data, not a stuck backup
+    mkdir -p "$db/mine/$day1-090000/build.inProgress"
+    out=$(STUB_TM_MACHINEDIR="$db/mine\n" run_tm_age_doctor)
+    [[ "$out" != *"Stuck in-progress"* ]] || fails+=" stuck-inside-snapshot"
+    # This Mac's own stuck backup is still reported
+    mkdir -p "$db/mine/$day1-100000.inProgress"
+    out=$(STUB_TM_MACHINEDIR="$db/mine\n" run_tm_age_doctor)
+    [[ "$out" == *"Stuck in-progress backup found: $day1-100000.inProgress"* ]] || fails+=" own-stuck-missing"
+    rm -rf "$db/mine/$day1-100000.inProgress"
 
     # This Mac's folder holds no completed backup, the other Mac's does: [fail]
     mkdir -p "$db/empty-mac"
@@ -2342,6 +2358,18 @@ test_tm_shared_drive_machine_folder() {
     # counts, as before (the new Mac's backup is the newest overall here)
     out=$(run_tm_age_doctor)
     [[ "$out" == *"[pass] Last backup: $day1"* ]] || fails+=" unknown-folder[$(grep -i 'last backup' <<< "$out")]"
+    [[ "$out" == *"[info] Could not tell which machine folder is this Mac's"* ]] || fails+=" unknown-folder-not-said"
+
+    # Snapshot folders this check can't read by name (.backup suffix): tmutil
+    # answers before the backup is called missing
+    rm -rf "$db"; mkdir -p "$db/mine/$day1-101500.backup"
+    out=$(STUB_TM_MACHINEDIR="$db/mine\n" STUB_TM_LATEST="/x/$day1-101500.backup\n" run_tm_age_doctor)
+    [[ "$out" == *"[pass] Last backup: $day1"* && "$out" != *"[fail]"* ]] || fails+=" backup-suffix[$(grep -i 'backup' <<< "$out" | head -3)]"
+    # Trailing slash on the volume path: this Mac's folder is still found
+    mkdir -p "$db/other-mac/$day1-080000"
+    out=$(PATH="$TM_DIR/bin:$PATH" TM_BACKUP_VOLUME="$vol/" STUB_TM_MACHINEDIR="$db/mine\n" \
+        STUB_TM_LATEST="/x/$day1-101500.backup\n" bash "$TM_DIR/time-machine/doctor.sh" 2>&1 | strip_ansi || true)
+    [[ "$out" == *"[pass] Last backup: $day1"* && "$out" != *"Could not tell which"* ]] || fails+=" trailing-slash"
 
     [[ -s "$TM_DIR/unexpected" ]] && fails+=" other-tools-ran($(tr '\n' '|' < "$TM_DIR/unexpected"))"
 

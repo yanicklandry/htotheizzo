@@ -7,6 +7,7 @@
 set -uo pipefail
 
 BACKUP_VOLUME="${TM_BACKUP_VOLUME:-/Volumes/Backup}"  # override is for tests
+BACKUP_VOLUME="${BACKUP_VOLUME%/}"
 WARN_FREE_GB=50      # warn if Backup volume has less than this free
 WARN_DAYS_SINCE=7    # [fail] if last backup is older than this many days
 
@@ -138,7 +139,13 @@ if [[ -d "$BACKUP_VOLUME" ]]; then
             # folder that sorts last, even when its backups are the old ones
             SNAP=$(find "$BACKUPDB" -maxdepth 2 -type d -name '????-??-??-??????' \
                 ! -name '*.inProgress' 2>/dev/null | awk -F/ '{print $NF}' | sort | tail -1)
+            if [[ -n "$SNAP" ]] && (( $(find "$BACKUPDB" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | wc -l) > 1 )); then
+                info "Could not tell which machine folder is this Mac's: using the newest backup of any Mac."
+            fi
         fi
+        # Snapshot folders named differently (an APFS .backup layout, say):
+        # ask tmutil before calling the backup missing
+        [[ -n "$SNAP" ]] || SNAP=$(tmutil_latest_snapshot)
     else
         # APFS backup volumes have no Backups.backupdb, and without Full Disk
         # Access it can't be read: ask tmutil, and if it can't tell either,
@@ -169,7 +176,9 @@ else
 
     # check for stuck inProgress (this Mac's folder when known)
     if [[ -d "$BACKUPDB" ]]; then
-        STUCK=$(find "${MACHINE_DIR:-$BACKUPDB}" -maxdepth 2 -type d -name '*.inProgress' 2>/dev/null | head -1)
+        # Snapshots sit one level below this Mac's folder, two below Backups.backupdb
+        STUCK_DEPTH=2; [[ -n "$MACHINE_DIR" ]] && STUCK_DEPTH=1
+        STUCK=$(find "${MACHINE_DIR:-$BACKUPDB}" -maxdepth "$STUCK_DEPTH" -type d -name '*.inProgress' 2>/dev/null | head -1)
         if [[ -n "$STUCK" ]]; then
             warn "Stuck in-progress backup found: $(basename "$STUCK"). Delete it if it is old."
         fi
