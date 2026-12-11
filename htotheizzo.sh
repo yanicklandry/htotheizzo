@@ -16,6 +16,23 @@ THISUSER="${THISUSER:-$(id -un)}"
 UNATTENDED="${UNATTENDED:-}"
 SUDO_SKIPPED_COUNT=0
 
+# Offline run: set by check_network when an unattended run finds no network.
+# Steps that download (updates, upgrades, self-updates) are then skipped;
+# local cleanup, health checks and the summary still run. Interactive runs
+# only warn and go on.
+OFFLINE_RUN=0
+
+# 1 once a brew upgrade hit its time limit: the cache scrubs (brew cleanup -s,
+# --prune=all) are skipped that run, so the next run resumes the downloads
+# instead of starting them over and timing out at the same point.
+BREW_UPGRADE_TIMED_OUT=0
+
+# Time limits (seconds) for the Homebrew upgrade steps, so a stalled download
+# cannot hang the run. Override with HTOTHEIZZO_BREW_CASK_TIMEOUT and
+# HTOTHEIZZO_BREW_FORMULA_TIMEOUT.
+BREW_CASK_TIMEOUT_DEFAULT=1800
+BREW_FORMULA_TIMEOUT_DEFAULT=1800
+
 # Scoped passwordless sudo for unattended runs (--install-sudoers).
 # Exact command lines (absolute path + exact arguments) the daily agent may run
 # as root without a password. Every entry must be a root-owned system binary
@@ -186,7 +203,8 @@ help() {
   echo "  --install-launchd   Run daily via a launchd agent (macOS; catches up after sleep)"
   echo "  --uninstall-launchd Remove the launchd agent"
   echo "  --status            Show the launchd agent, sudo rule and recent runs"
-  echo "  --unattended        Never prompt; skip steps that need sudo (used by the agent)"
+  echo "  --unattended        Never prompt; skip steps that need sudo (used by the agent),"
+  echo "                      and skip downloads when the network check fails"
   echo "  --install-sudoers   Let the unattended run do routine root maintenance without a password (macOS)"
   echo "  --uninstall-sudoers Remove that sudo rule"
   echo "  --create-snapshot   Create system snapshot before updates"
@@ -201,6 +219,9 @@ help() {
   echo "  force_antares_reinstall=1    Reinstall antares watchers even if their definitions did not change"
   echo "  spotlight_rebuild=1          Rebuild the Spotlight index this run (off by default)"
   echo "  WEEKLY_CACHE_CLEAN_DAYS=N    Days between weekly cache cleans (default 7)"
+  echo "  HTOTHEIZZO_BREW_CASK_TIMEOUT=S     Seconds brew upgrade --cask --greedy may take (default $BREW_CASK_TIMEOUT_DEFAULT)"
+  echo "  HTOTHEIZZO_BREW_FORMULA_TIMEOUT=S  Seconds brew upgrade (formulae) may take (default $BREW_FORMULA_TIMEOUT_DEFAULT)"
+  echo "                               On timeout: a warning, then the run goes on"
   echo "  HTOTHEIZZO_HOUR=H HTOTHEIZZO_MINUTE=M   Daily time for --install-launchd (default 02:00)"
   echo ""
   echo "Features:"
@@ -300,6 +321,28 @@ check_disk_space() {
   fi
 }
 
+# True if any probe reaches the internet. Each probe is short and bounded
+# (worst case, all failing: about 2 x 3s + 3 x 8s):
+#   - ping by IP, so slow DNS cannot fail it. macOS ping -W is in
+#     milliseconds (-W 5 gave up after 5 ms); -t is its timeout in seconds.
+#   - HTTPS to hosts reachable from mainland China too (Google is blocked
+#     there), with time for a slow DNS answer, then to an IP address (no DNS
+#     at all) for networks that block ping and have very slow DNS.
+_network_reachable() {
+  local -a ping_limit=(-W 3)
+  if [[ "$OSTYPE" == "darwin"* ]]; then ping_limit=(-t 3); fi
+  local ip url
+  for ip in 1.1.1.1 8.8.8.8; do
+    if ping -c 1 "${ping_limit[@]}" "$ip" >/dev/null 2>&1; then return 0; fi
+  done
+  if command -v curl >/dev/null 2>&1; then
+    for url in https://captive.apple.com/hotspot-detect.html https://github.com https://1.1.1.1; do
+      if curl -fsS --connect-timeout 5 --max-time 8 -o /dev/null "$url" >/dev/null 2>&1; then return 0; fi
+    done
+  fi
+  return 1
+}
+
 check_network() {
   if [[ -n "${skip_network_check:-}" ]]; then
     log "Skipped network_check"
@@ -308,21 +351,7 @@ check_network() {
 
   log "Checking network connectivity..."
 
-  # Test connectivity with timeout
-  local connected=false
-
-  # Try ping with 5 second timeout
-  if ping -c 1 -W 5 8.8.8.8 >/dev/null 2>&1; then
-    connected=true
-  elif ping -c 1 -W 5 1.1.1.1 >/dev/null 2>&1; then
-    connected=true
-  elif command_exists curl && curl -fsS --max-time 5 -o /dev/null https://www.google.com; then
-    # ICMP is commonly blocked by VPNs/proxies/corporate networks even when HTTPS works;
-    # fall back to an actual HTTPS request before declaring no connectivity.
-    connected=true
-  fi
-
-  if [[ "$connected" == "true" ]]; then
+  if _network_reachable; then
     log "Network connectivity: OK"
 
     # Check for metered connections on macOS
@@ -331,9 +360,22 @@ check_network() {
       # This is informational only
       log "Note: Large updates may consume significant bandwidth"
     fi
+  elif [[ -n "$UNATTENDED" ]]; then
+    # Nobody is there to retry: skip the downloads instead of letting each
+    # one stall, and keep the local work. Said once, in the summary.
+    OFFLINE_RUN=1
+    export HOMEBREW_NO_AUTO_UPDATE=1
+    log "Warning: Network check failed, so this unattended run skips every download (updates, upgrades, self-updates) and does only local cleanup and health checks"
   else
     log "Warning: Network connectivity check failed. Updates may fail without internet connection."
   fi
+}
+
+# In an offline run, log that a download step is skipped and return 0;
+# otherwise return 1 so the caller runs the step.
+offline_skip() {  # what
+  (( OFFLINE_RUN == 1 )) || return 1
+  log "Skipped (offline): $1"
 }
 
 check_uptime() {
@@ -605,6 +647,77 @@ _path_size() {
   echo "${out:-unknown}"
 }
 
+# Stop a process and every process it started: TERM first, KILL for whatever
+# is still there 5s later. Each process is paused (STOP) before its children
+# are listed, so none can start a new one that the list would miss.
+_kill_tree() {  # pid
+  local -a queue=("$1") all=()
+  local p child i alive
+  while (( ${#queue[@]} > 0 )); do
+    p="${queue[0]}"
+    queue=("${queue[@]:1}")
+    kill -STOP "$p" 2>/dev/null || continue
+    all+=("$p")
+    while IFS= read -r child; do
+      [[ -n "$child" ]] && queue+=("$child")
+    done < <(pgrep -P "$p" 2>/dev/null || true)
+  done
+  (( ${#all[@]} > 0 )) || return 0
+  kill -TERM "${all[@]}" 2>/dev/null || true
+  kill -CONT "${all[@]}" 2>/dev/null || true
+  for i in 1 2 3 4 5; do
+    alive=0
+    for p in "${all[@]}"; do
+      if kill -0 "$p" 2>/dev/null; then alive=1; fi
+    done
+    (( alive == 1 )) || return 0
+    sleep 1
+  done
+  for p in "${all[@]}"; do
+    if kill -0 "$p" 2>/dev/null; then kill -9 "$p" 2>/dev/null || true; fi
+  done
+}
+
+# Run a command under a time limit (whole seconds). Returns the command's own
+# status, or 124 when the limit was reached; the command and everything it
+# started are then stopped, so nothing it left behind keeps a $(...) capture
+# waiting. Prefers gtimeout/timeout (both stop the command's descendants too,
+# and KILL 30s after TERM); without either, a bash loop does the same job.
+# A caller that sets _limit_foreground=1 (someone at the terminal) keeps the
+# command in the terminal's process group, so Ctrl-C and password prompts
+# work; only the command itself is then timed out, and without a timeout tool
+# there is no limit (the person there can stop it).
+# Usage: _run_with_limit <seconds> <command> [args...]
+_run_with_limit() {
+  local limit="$1" rc=0 start=$SECONDS fg="${_limit_foreground:-}"
+  shift
+  local -a opts=(-k 30)
+  if [[ -n "$fg" ]]; then opts=(--foreground -k 30); fi
+  if command -v gtimeout >/dev/null 2>&1; then
+    gtimeout "${opts[@]}" "$limit" "$@" || rc=$?
+  elif command -v timeout >/dev/null 2>&1; then
+    timeout "${opts[@]}" "$limit" "$@" || rc=$?
+  elif [[ -n "$fg" ]]; then
+    "$@" || rc=$?
+  else
+    "$@" &
+    local pid=$!
+    while kill -0 "$pid" 2>/dev/null && (( SECONDS - start < limit )); do
+      sleep 1
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      _kill_tree "$pid"
+      wait "$pid" 2>/dev/null || true
+      rc=124
+    else
+      wait "$pid" || rc=$?
+    fi
+  fi
+  # A command that ignored TERM and needed the KILL exits 137, not 124
+  if (( rc == 137 && SECONDS - start >= limit )); then rc=124; fi
+  return "$rc"
+}
+
 # Run a cleanup command under a time limit and report what really happened.
 # Instead of one "timed out or failed" warning, this tells apart:
 #   - a real timeout (exit 124)
@@ -626,25 +739,7 @@ _run_cleanup() {
   local errfile rc=0
   errfile=$(mktemp "${TMPDIR:-/tmp}/htotheizzo-cleanup.XXXXXX") || errfile=/dev/null
 
-  if command -v gtimeout >/dev/null 2>&1; then
-    gtimeout "$limit" "$@" 2>"$errfile" || rc=$?
-  elif command -v timeout >/dev/null 2>&1; then
-    timeout "$limit" "$@" 2>"$errfile" || rc=$?
-  else
-    "$@" 2>"$errfile" &
-    local pid=$! elapsed=0
-    while kill -0 "$pid" 2>/dev/null && (( elapsed < limit )); do
-      sleep 1
-      elapsed=$((elapsed + 1))
-    done
-    if kill -0 "$pid" 2>/dev/null; then
-      kill "$pid" 2>/dev/null || true
-      wait "$pid" 2>/dev/null || true
-      rc=124
-    else
-      wait "$pid" || rc=$?
-    fi
-  fi
+  _run_with_limit "$limit" "$@" 2>"$errfile" || rc=$?
 
   if (( rc == 124 )); then
     log "Warning: $label timed out after ${limit}s"
@@ -786,8 +881,11 @@ clean_dev_caches() {
     fi
   fi
 
-  # Homebrew: remove all cached downloads, not just old ones
-  if _dev_tool_present brew; then
+  # Homebrew: remove all cached downloads, not just old ones (unless an
+  # upgrade timed out this run: the next run resumes those downloads)
+  if _dev_tool_present brew && (( BREW_UPGRADE_TIMED_OUT == 1 )); then
+    log "Homebrew cache kept: an upgrade timed out, so the next run resumes its downloads"
+  elif _dev_tool_present brew; then
     log "Homebrew cache: $(_path_size "$(brew --cache 2>/dev/null)")"
     maybe_run "brew cleanup --prune=all" && cleaned+=("brew") || log "Warning: brew cleanup --prune=all failed"
   fi
@@ -1331,11 +1429,13 @@ update_linux() {
     sudo echo "Got sudo."
   fi
   
-  update_apt
-  update_snap
-  update_flatpak
-  update_appimage
-  update_bun
+  if ! offline_skip "apt, snap, flatpak, AppImage and bun updates"; then
+    update_apt
+    update_snap
+    update_flatpak
+    update_appimage
+    update_bun
+  fi
   clean_logs
   if should_run browser_caches; then
     clean_browser_caches
@@ -1495,6 +1595,111 @@ update_claude() {
   return 0
 }
 
+# Seconds allowed for a step: the env var named $1 if it holds a positive
+# whole number, else the default $2
+_limit_from_env() {  # var_name default
+  local val="${!1:-}"
+  if [[ "$val" =~ ^[0-9]+$ ]] && (( 10#$val > 0 )); then
+    echo "$((10#$val))"
+    return 0
+  fi
+  if [[ -n "$val" ]]; then log "Note: $1=$val is not a positive number of seconds; using $2"; fi
+  echo "$2"
+}
+
+# 1800 => "30 min", 90 => "90s"
+_fmt_limit() {
+  if (( $1 % 60 == 0 )); then echo "$(( $1 / 60 )) min"; else echo "${1}s"; fi
+}
+
+# mutate, under a time limit (status 124 when the limit was reached)
+_mutate_limited() {  # seconds command [args...]
+  local limit="$1"
+  shift
+  if [[ -n "${MOCK_MODE:-}" ]]; then
+    _mock_log "Would run: $*"
+    return 0
+  fi
+  # Attended terminal run: keep Ctrl-C and sudo prompts (pkg casks) working
+  local _limit_foreground=""
+  if [[ -t 0 && -z "$UNATTENDED" ]]; then _limit_foreground=1; fi
+  _run_with_limit "$limit" "$@"
+}
+
+# brew outdated and the cask and formula upgrades, each upgrade under its
+# time limit. A timeout is a warning; the run goes on.
+# Note: brew upgrade automatically runs brew update first (since Homebrew 1.0)
+_brew_upgrades() {  # with_casks
+  local with_casks="${1:-false}"
+
+  if [[ "$with_casks" == "true" ]]; then
+    brew outdated --greedy || log "Warning: brew outdated failed"
+
+    local cask_limit cask_output="" cask_exit_code=0
+    cask_limit=$(_limit_from_env HTOTHEIZZO_BREW_CASK_TIMEOUT "$BREW_CASK_TIMEOUT_DEFAULT")
+    if [[ -n "${VERBOSE_MODE:-}" ]]; then
+      _mutate_limited "$cask_limit" brew upgrade --cask --greedy || cask_exit_code=$?
+    else
+      # Capture cask upgrade output to extract error details
+      cask_output=$(_mutate_limited "$cask_limit" brew upgrade --cask --greedy 2>&1) || cask_exit_code=$?
+    fi
+
+    if [[ $cask_exit_code -eq 124 ]]; then
+      BREW_UPGRADE_TIMED_OUT=1
+      log "Warning: brew upgrade --cask --greedy timed out after $(_fmt_limit "$cask_limit") and was stopped (limit: HTOTHEIZZO_BREW_CASK_TIMEOUT); going on with the rest of the run"
+    fi
+    if [[ $cask_exit_code -ne 0 && -n "${VERBOSE_MODE:-}" ]]; then
+      [[ $cask_exit_code -eq 124 ]] || log "Warning: brew cask upgrade failed"
+    elif [[ $cask_exit_code -ne 0 ]]; then
+      # Each cask once: brew names a failed cask on several lines
+      local failed_casks
+      failed_casks=$(echo "$cask_output" | grep -oE "Cask '[^']+'" | sed "s/Cask '//" | sed "s/'$//" | awk '!seen[$0]++' | tr '\n' ',' | sed 's/,$//; s/,/, /g' || true)
+      if [[ -n "$failed_casks" ]]; then
+        log "Warning: brew cask upgrade failed for: $failed_casks"
+      elif [[ $cask_exit_code -ne 124 ]]; then
+        log "Warning: brew cask upgrade failed"
+      fi
+      log "Cask upgrade output: $cask_output"
+
+      # Detect missing app source errors and suggest the fix
+      while IFS= read -r line; do
+        if [[ "$line" =~ ^Error:\ ([^:]+):\ It\ seems\ the\ App\ source\ \'([^\']+)\'\ is\ not\ there ]]; then
+          local broken_cask="${BASH_REMATCH[1]}"
+          log "Fix: run: brew uninstall --cask --force $broken_cask && brew install --cask $broken_cask"
+        fi
+      done <<< "$cask_output"
+    fi
+  fi
+
+  local formula_limit _brew_upgrade_exit=0
+  formula_limit=$(_limit_from_env HTOTHEIZZO_BREW_FORMULA_TIMEOUT "$BREW_FORMULA_TIMEOUT_DEFAULT")
+  if [[ -n "${VERBOSE_MODE:-}" ]]; then
+    _mutate_limited "$formula_limit" brew upgrade || _brew_upgrade_exit=$?
+    if [[ $_brew_upgrade_exit -ne 0 && $_brew_upgrade_exit -ne 124 ]]; then log "Warning: brew upgrade failed"; fi
+  else
+    local _brew_upgrade_log="${TMPDIR:-/tmp}/htotheizzo-brew-upgrade-$(date +%Y%m%d-%H%M%S).log"
+    local _brew_upgrade_out
+    _brew_upgrade_out=$(_mutate_limited "$formula_limit" brew upgrade 2>&1) || _brew_upgrade_exit=$?
+    printf '%s\n' "$_brew_upgrade_out" | grep -E "^(==>|Error:|Warning:|✔|✘)" || true
+    if [[ $_brew_upgrade_exit -ne 0 ]]; then
+      printf '%s\n' "$_brew_upgrade_out" > "$_brew_upgrade_log"
+      local _failed_pkgs
+      # No "Error:" line (a timeout, a crash) must not end the run (pipefail)
+      _failed_pkgs=$(printf '%s\n' "$_brew_upgrade_out" | grep -E "^Error:" | sed 's/^Error: //' | head -5 | tr '\n' '; ' || true)
+      if [[ -n "${_failed_pkgs:-}" ]]; then
+        log "Warning: brew upgrade failed for: ${_failed_pkgs%; }"
+      elif [[ $_brew_upgrade_exit -ne 124 ]]; then
+        log "Warning: brew upgrade failed"
+      fi
+      log "Full brew upgrade log: $_brew_upgrade_log"
+    fi
+  fi
+  if [[ $_brew_upgrade_exit -eq 124 ]]; then
+    BREW_UPGRADE_TIMED_OUT=1
+    log "Warning: brew upgrade timed out after $(_fmt_limit "$formula_limit") and was stopped (limit: HTOTHEIZZO_BREW_FORMULA_TIMEOUT); going on with the rest of the run"
+  fi
+}
+
 update_homebrew() {
   local with_casks="${1:-false}"
 
@@ -1504,72 +1709,29 @@ update_homebrew() {
     log "Updating Homebrew..."
   fi
 
-  # Note: brew upgrade automatically runs brew update first (since Homebrew 1.0)
-  if [[ "$with_casks" == "true" ]]; then
-    brew outdated --greedy || log "Warning: brew outdated failed"
-
-    if [[ -n "${VERBOSE_MODE:-}" ]]; then
-      mutate brew upgrade --cask --greedy || log "Warning: brew cask upgrade failed"
-    else
-      # Capture cask upgrade output to extract error details
-      local cask_output
-      local cask_exit_code=0
-      cask_output=$(mutate brew upgrade --cask --greedy 2>&1) || cask_exit_code=$?
-
-      if [[ $cask_exit_code -ne 0 ]]; then
-        local failed_casks=$(echo "$cask_output" | grep -oE "Cask '[^']+'" | sed "s/Cask '//" | sed "s/'$//" | tr '\n' ', ' | sed 's/,$//')
-        if [[ -n "$failed_casks" ]]; then
-          log "Warning: brew cask upgrade failed for: $failed_casks"
-        else
-          log "Warning: brew cask upgrade failed"
-        fi
-        log "Cask upgrade output: $cask_output"
-
-        # Detect missing app source errors and suggest the fix
-        while IFS= read -r line; do
-          if [[ "$line" =~ ^Error:\ ([^:]+):\ It\ seems\ the\ App\ source\ \'([^\']+)\'\ is\ not\ there ]]; then
-            local broken_cask="${BASH_REMATCH[1]}"
-            log "Fix: run: brew uninstall --cask --force $broken_cask && brew install --cask $broken_cask"
-          fi
-        done <<< "$cask_output"
-      fi
-    fi
+  if ! offline_skip "brew outdated and brew upgrade (cleanup and brew doctor still run)"; then
+    _brew_upgrades "$with_casks"
   fi
 
-  if [[ -n "${VERBOSE_MODE:-}" ]]; then
-    mutate brew upgrade || log "Warning: brew upgrade failed"
+  if (( BREW_UPGRADE_TIMED_OUT == 1 )); then
+    log "Skipped brew cleanup -s: an upgrade timed out, so its downloads are kept for the next run to resume"
   else
-    local _brew_upgrade_log="${TMPDIR:-/tmp}/htotheizzo-brew-upgrade-$(date +%Y%m%d-%H%M%S).log"
-    local _brew_upgrade_out _brew_upgrade_exit=0
-    _brew_upgrade_out=$(mutate brew upgrade 2>&1) || _brew_upgrade_exit=$?
-    printf '%s\n' "$_brew_upgrade_out" | grep -E "^(==>|Error:|Warning:|✔|✘)" || true
-    if [[ $_brew_upgrade_exit -ne 0 ]]; then
-      printf '%s\n' "$_brew_upgrade_out" > "$_brew_upgrade_log"
-      local _failed_pkgs
-      _failed_pkgs=$(printf '%s\n' "$_brew_upgrade_out" | grep -E "^Error:" | sed 's/^Error: //' | head -5 | tr '\n' '; ')
-      if [[ -n "${_failed_pkgs:-}" ]]; then
-        log "Warning: brew upgrade failed for: ${_failed_pkgs%; }"
+    local _cleanup_out _cleanup_exit=0
+    _cleanup_out=$(mutate brew cleanup -s 2>&1) || _cleanup_exit=$?
+    printf '%s\n' "$_cleanup_out"
+    if [[ $_cleanup_exit -ne 0 ]]; then
+      if printf '%s\n' "$_cleanup_out" | grep -q "Permission denied"; then
+        local _bad_path
+        _bad_path=$(printf '%s\n' "$_cleanup_out" | grep -A1 "Fix your permissions on:" | tail -1 | tr -d ' ')
+        log "Warning: brew cleanup failed (permission denied)"
+        if [[ -n "${_bad_path:-}" ]]; then
+          log "Fix: sudo chown -R \$(whoami) $_bad_path"
+        else
+          log "Fix: sudo chown -R \$(whoami) /opt/homebrew"
+        fi
       else
-        log "Warning: brew upgrade failed"
+        log "Warning: brew cleanup failed"
       fi
-      log "Full brew upgrade log: $_brew_upgrade_log"
-    fi
-  fi
-  local _cleanup_out _cleanup_exit=0
-  _cleanup_out=$(mutate brew cleanup -s 2>&1) || _cleanup_exit=$?
-  printf '%s\n' "$_cleanup_out"
-  if [[ $_cleanup_exit -ne 0 ]]; then
-    if printf '%s\n' "$_cleanup_out" | grep -q "Permission denied"; then
-      local _bad_path
-      _bad_path=$(printf '%s\n' "$_cleanup_out" | grep -A1 "Fix your permissions on:" | tail -1 | tr -d ' ')
-      log "Warning: brew cleanup failed (permission denied)"
-      if [[ -n "${_bad_path:-}" ]]; then
-        log "Fix: sudo chown -R \$(whoami) $_bad_path"
-      else
-        log "Fix: sudo chown -R \$(whoami) /opt/homebrew"
-      fi
-    else
-      log "Warning: brew cleanup failed"
     fi
   fi
   mutate brew autoremove || log "Warning: brew autoremove failed"
@@ -1580,7 +1742,9 @@ update_homebrew() {
   if [[ -f "$brewfile" ]]; then
     log "Checking Brewfile: $brewfile"
     if ! brew bundle check --file="$brewfile" 2>/dev/null; then
-      mutate brew bundle install --file="$brewfile" || log "Warning: brew bundle install failed"
+      if ! offline_skip "brew bundle install"; then
+        mutate brew bundle install --file="$brewfile" || log "Warning: brew bundle install failed"
+      fi
     else
       log "Brewfile is up to date"
     fi
@@ -1970,9 +2134,10 @@ update_sparkle_apps() {
   # Apps already kept current by `brew upgrade --cask` (ran earlier in this script)
   # don't need a second, failure-prone update path through their Sparkle feed.
   # A brew failure here must not end the run (set -e): warn and go on without
-  # the filter.
+  # the filter. Plain command -v, not command_exists: skip_brew and only_ mode
+  # decide whether brew upgrades run, not whether brew's apps are brew's.
   local _cask_app_paths="" _casks="" _cask_info=""
-  if command_exists brew; then
+  if command -v brew >/dev/null 2>&1; then
     if ! _casks=$(brew list --cask 2>/dev/null); then
       log "Warning: brew list --cask failed, so Homebrew cask apps are not skipped by the Sparkle update this run"
       _casks=""
@@ -2289,7 +2454,10 @@ update() {
     check_battery
     check_disk_space
     check_network
-    estimate_update_sizes
+    # brew/npm outdated reach the network
+    if ! offline_skip "update size estimate"; then
+      estimate_update_sizes
+    fi
     show_security_update_info
   fi
 
@@ -2345,12 +2513,13 @@ update() {
     fi
 
     # CocoaPods update (iOS/macOS development)
-    if command_exists pod; then
+    if command_exists pod && ! offline_skip "pod repo update"; then
       log "Updating CocoaPods repositories..."
       mutate pod repo update || log "Warning: pod repo update failed"
     fi
 
-    if [[ -z "${skip_softwareupdate:-}" ]] && command_exists softwareupdate; then
+    if [[ -z "${skip_softwareupdate:-}" ]] && command_exists softwareupdate \
+        && ! offline_skip "softwareupdate (macOS update list)"; then
       local sw_list
       sw_list=$(softwareupdate --list 2>&1 | grep -v "^Software Update Tool" | grep -v "^Copyright" || true)
       log "Available macOS software updates:"
@@ -2410,27 +2579,32 @@ update() {
     fi
 
     # Update Mac App Store using : https://github.com/argon/mas
-    if command_exists mas; then
+    if command_exists mas && ! offline_skip "Mac App Store updates"; then
       log "Updating Mac App Store..."
       MAS_NO_AUTO_INDEX=1
       mutate mas upgrade || log "Warning: mas upgrade failed"
     fi
 
     # Update Microsoft Office
-    if [ -d "/Library/Application Support/Microsoft/MAU2.0/Microsoft AutoUpdate.app" ]; then
+    if [ -d "/Library/Application Support/Microsoft/MAU2.0/Microsoft AutoUpdate.app" ] \
+        && ! offline_skip "Microsoft AutoUpdate"; then
       log "Opening Microsoft AutoUpdate..."
       mutate open "/Library/Application Support/Microsoft/MAU2.0/Microsoft AutoUpdate.app" || log "Warning: failed to open Microsoft AutoUpdate"
     fi
 
     if should_run antares; then
-      update_antares
+      if ! offline_skip "antares self-update (git pull)"; then
+        update_antares
+      fi
       check_antares_health_fda
     else
       log "Skipped antares"
     fi
 
     if should_run sparkle; then
-      update_sparkle_apps
+      if ! offline_skip "Sparkle app updates"; then
+        update_sparkle_apps
+      fi
     else
       log "Skipped sparkle"
     fi
@@ -2492,13 +2666,28 @@ update() {
 
     # update
     update_linux
-    if command_exists rpi-update; then
+    if command_exists rpi-update && ! offline_skip "rpi-update"; then
       mutate rpi-update || log "Warning: rpi-update failed"
     fi
 
   else
     echo "We don't have update functions for OS: ${OSTYPE}"
     echo "Moving on..."
+  fi
+
+  # Everything from here to the summary downloads. Offline, only its daily
+  # local cleanups run (containers, uv cache prune); the tool-specific ones
+  # (npm cache verify, cargo cache, composer, gem, rvm) and the weekly cache
+  # cleans wait for the next online run.
+  if (( OFFLINE_RUN == 1 )); then
+    log "Skipped (offline): self-update, VS Code extensions, Claude Code, GSD and the shell, language and dev tool updates"
+    clean_containers
+    if command_exists uv; then
+      progress "Pruning uv cache"
+      _uv_cache prune
+    fi
+    finish_run
+    return 0
   fi
 
   # Self-update (can be skipped with environment variable)
@@ -2731,33 +2920,7 @@ update() {
     mutate composer clear-cache || log "Warning: composer cache clear failed"
   fi
 
-  # Container cleanup (Docker Desktop, OrbStack, Podman)
-  if command_exists docker; then
-    # Check if Docker daemon is actually running
-    if ! docker info &>/dev/null; then
-      log "Docker command found but daemon is not running (skipping cleanup)"
-    else
-      # Detect which container runtime is being used
-      if pgrep -q "OrbStack"; then
-        log "Cleaning up OrbStack containers..."
-      elif command_exists podman && docker --version 2>/dev/null | grep -q "podman"; then
-        log "Cleaning up Podman containers..."
-      else
-        log "Cleaning up Docker containers..."
-      fi
-      mutate docker system prune -af --volumes || log "Warning: docker system prune failed"
-      progress "Pruning Docker builder cache"
-      mutate docker builder prune -f || log "Warning: docker builder prune failed"
-    fi
-  elif command_exists podman; then
-    # Podman without docker alias - check if running
-    if ! podman info &>/dev/null; then
-      log "Podman command found but service is not running (skipping cleanup)"
-    else
-      log "Cleaning up Podman containers..."
-      mutate podman system prune -af --volumes || log "Warning: podman system prune failed"
-    fi
-  fi
+  clean_containers
 
   # asdf version manager
   if command_exists asdf; then
@@ -3063,12 +3226,51 @@ update() {
   fi
 
 
+  finish_run
+}
+
+# Container cleanup (Docker Desktop, OrbStack, Podman). Local only, so it also
+# runs in an offline run.
+clean_containers() {
+  if command_exists docker; then
+    # Check if Docker daemon is actually running
+    if ! docker info &>/dev/null; then
+      log "Docker command found but daemon is not running (skipping cleanup)"
+    else
+      # Detect which container runtime is being used
+      if pgrep -q "OrbStack"; then
+        log "Cleaning up OrbStack containers..."
+      elif command_exists podman && docker --version 2>/dev/null | grep -q "podman"; then
+        log "Cleaning up Podman containers..."
+      else
+        log "Cleaning up Docker containers..."
+      fi
+      mutate docker system prune -af --volumes || log "Warning: docker system prune failed"
+      progress "Pruning Docker builder cache"
+      mutate docker builder prune -f || log "Warning: docker builder prune failed"
+    fi
+  elif command_exists podman; then
+    # Podman without docker alias - check if running
+    if ! podman info &>/dev/null; then
+      log "Podman command found but service is not running (skipping cleanup)"
+    else
+      log "Cleaning up Podman containers..."
+      mutate podman system prune -af --volumes || log "Warning: podman system prune failed"
+    fi
+  fi
+}
+
+# Post-update checks, notes, the end-of-run summary and the notification
+finish_run() {
   # Post-update checks
   if ! _only_mode_active; then
     check_uptime
   fi
 
-  mark_weekly_cache_clean_done
+  # Offline, the weekly cache cleans (in the skipped tool updates) did not run
+  if (( OFFLINE_RUN == 0 )); then
+    mark_weekly_cache_clean_done
+  fi
 
   if (( SUDO_SKIPPED_COUNT > 0 )); then
     # "N step(s) needing sudo were skipped" is parsed by show_status
@@ -3101,6 +3303,7 @@ update() {
   if (( ${#BREW_DOCTOR_WARNINGS[@]} > 0 )); then extra+="; see brew doctor fixes"; fi
   if (( SUDO_SKIPPED_COUNT > 0 )); then extra+="; $SUDO_SKIPPED_COUNT admin step(s) skipped"; fi
   if (( PENDING_OS_UPDATES > 0 )); then extra+="; macOS updates pending"; fi
+  if (( OFFLINE_RUN == 1 )); then extra+="; offline, downloads skipped"; fi
   if [[ $error_count -eq 0 ]]; then
     send_notification "htotheizzo" "All updates completed successfully$extra"
   else
