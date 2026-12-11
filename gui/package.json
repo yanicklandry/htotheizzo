@@ -16,18 +16,10 @@
     "url": "https://github.com/yanicklandry/htotheizzo.git"
   },
   "engines": {
-    "node": ">=18.0.0",
+    "node": ">=22.12.0",
     "npm": ">=9.0.0"
   },
   "devDependencies": {
-    "electron": "^39.0.0"
-  },
-  "allowScripts": {
-    "electron@39.8.10": true
-  },
-  "overrides": {
-    "extract-zip": {
-      "yauzl": "^3.3.1"
-    }
+    "electron": "^45.6.1"
   }
 }

@@ -31,17 +31,36 @@ cd "$GUI_DIR"
 if [ ! -d "node_modules" ]; then
     log "Installing GUI dependencies..."
     npm install
-elif [ -d "node_modules/electron" ] && [ ! -f "node_modules/electron/path.txt" ] &&
-    [ -z "${ELECTRON_OVERRIDE_DIST_PATH:-}" ]; then
-    # An install without the Electron binary stays that way: start over.
-    log "Electron binary is missing: reinstalling GUI dependencies..."
-    npm ci
 fi
 
 # Check if Electron is installed locally
 if [ ! -d "node_modules/electron" ]; then
     log "Installing Electron..."
     npm install electron --save-dev
+fi
+
+# An install made before the lock file moved to another Electron keeps running
+# the old one: node_modules is never compared with the lock otherwise. A custom
+# ELECTRON_OVERRIDE_DIST_PATH means the user supplies the binary, so skip it.
+if [ -z "${ELECTRON_OVERRIDE_DIST_PATH:-}" ] && [ -f package-lock.json ] &&
+    [ -f node_modules/electron/package.json ]; then
+    # First "version" after the electron entry of the lock, and of the package
+    ver='match($0, /"version": *"[^"]*"/) { v = substr($0, RSTART, RLENGTH); sub(/^"version": *"/, "", v); sub(/"$/, "", v); print v; exit }'
+    want=$(awk '/"node_modules\/electron": \{/ {f=1} f && '"$ver" package-lock.json)
+    have=$(awk "$ver" node_modules/electron/package.json)
+    if [ -n "$want" ] && [ "$have" != "$want" ]; then
+        log "Electron ${have:-?} is installed but the lock file wants $want: reinstalling GUI dependencies..."
+        npm ci
+    fi
+fi
+
+# Electron 45 has no postinstall: npm only unpacks the package and the binary
+# is downloaded by node_modules/electron/install.js (npx install-electron), which
+# also repairs an install that failed half way. path.txt is written last, so its
+# absence means there is no usable binary.
+if [ -z "${ELECTRON_OVERRIDE_DIST_PATH:-}" ] && [ ! -f "node_modules/electron/path.txt" ]; then
+    log "Electron binary is missing: downloading it..."
+    node node_modules/electron/install.js
 fi
 
 # Launch the GUI

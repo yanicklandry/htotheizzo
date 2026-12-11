@@ -2408,23 +2408,26 @@ test_gui_install_manifest() {
     want=$(jq -r '.devDependencies.electron' "$pkg")
     got=$(jq -r '.packages["node_modules/electron"].version' "$lock")
     [[ "${got%%.*}" == "$(sed 's/^[^0-9]*//; s/\..*//' <<< "$want")" ]] || fails+=" lock-electron[$got for $want]"
-    # npm 12 blocks the postinstall that downloads the binary unless this
-    # exact version is approved
-    [[ "$(jq -r --arg k "electron@$got" '.allowScripts[$k]' "$pkg")" == true ]] || fails+=" not-approved[electron@$got]"
-    # yauzl 2 stops after the first zip entry on Node 26: the Electron install
-    # exits 0 with no binary
-    local yauzl
-    yauzl=$(jq -r '.packages | to_entries[] | select(.key | endswith("node_modules/yauzl")) | .value.version' "$lock")
+    # Electron below 45 has the high severity advisories npm audit reports
+    [[ "$got" =~ ^[0-9]+\. ]] && (( ${got%%.*} >= 45 )) || fails+=" electron-too-old[$got]"
+    # npm 12 blocks an install script unless this exact version is approved.
+    # Electron 45 has none: install.js downloads the binary (htotheizzo-gui.sh
+    # runs it), so nothing needs approving unless that comes back.
+    if [[ "$(jq -r '.packages["node_modules/electron"].hasInstallScript // false' "$lock")" == true ]]; then
+        [[ "$(jq -r --arg k "electron@$got" '.allowScripts[$k]' "$pkg")" == true ]] || fails+=" not-approved[electron@$got]"
+    fi
+    # extract-zip (old Electron's unzip) has two high severity advisories, and
+    # its yauzl 2 stops after the first zip entry on Node 26. Electron 45 uses
+    # its own unzip, so neither belongs in the lock; a yauzl that comes back
+    # must be 3 or later.
     local v
-    [[ -n "$yauzl" ]] || fails+=" no-yauzl-in-lock"
-    v=$(jq -r '.overrides["extract-zip"].yauzl // "none"' "$pkg")
-    [[ "$v" =~ ^\^[3-9]\. ]] || fails+=" override[$v]"
-    for v in $yauzl; do
+    [[ -z "$(jq -r '.packages | keys[] | select(endswith("node_modules/extract-zip"))' "$lock")" ]] || fails+=" extract-zip-in-lock"
+    for v in $(jq -r '.packages | to_entries[] | select(.key | endswith("node_modules/yauzl")) | .value.version' "$lock"); do
         [[ "${v%%.*}" -ge 3 ]] || fails+=" yauzl[$v]"
     done
 
     if [[ -z "$fails" ]]; then
-        log_pass "Lock file in sync, Electron postinstall approved, zip reader works on Node 26"
+        log_pass "Lock file in sync, Electron 45 or later, no vulnerable extract-zip"
     else
         log_fail "GUI install manifest:$fails"
     fi
@@ -2507,25 +2510,60 @@ test_gui_app_name() {
 
 test_gui_broken_install() {
     TESTS_RUN=$((TESTS_RUN + 1))
-    log_test "GUI launcher reinstalls when the Electron binary is missing"
+    log_test "GUI launcher downloads a missing Electron binary and replaces a stale install"
 
     local fails="" out
 
     make_gui_fixture
     : > "$HTZ_STUB_MUTATIONS"
     out=$(run_gui_fixture) || fails+=" exit=$?"
-    grep -q '^npm ' "$HTZ_STUB_MUTATIONS" && fails+=" healthy-tree-reinstalled"
+    grep -q '^\(npm\|node\) ' "$HTZ_STUB_MUTATIONS" && fails+=" healthy-tree-reinstalled"
 
     # What a failed unzip leaves behind: the package, no path.txt
     rm "$GUI_FIX/gui/node_modules/electron/path.txt"
     : > "$HTZ_STUB_MUTATIONS"
     out=$(run_gui_fixture) || fails+=" exit2=$?"
-    [[ "$(grep '^npm ' "$HTZ_STUB_MUTATIONS" | head -1)" == "npm ci" ]] \
+    # npm ci would not help: Electron 45 has no postinstall, so only
+    # install.js downloads the binary (the stub leaves no path.txt, so the
+    # launcher then falls back to npm start)
+    grep -q '^npm ci' "$HTZ_STUB_MUTATIONS" && fails+=" npm-ci"
+    [[ "$(head -1 "$HTZ_STUB_MUTATIONS")" == "node node_modules/electron/install.js" ]] \
         || fails+=" not-reinstalled[$(tr '\n' '|' < "$HTZ_STUB_MUTATIONS")]"
     : > "$HTZ_STUB_MUTATIONS"
 
+    # A custom binary location is the user's: nothing is downloaded or
+    # reinstalled for it, even when node_modules is stale and has no binary
+    make_gui_fixture
+    rm "$GUI_FIX/gui/node_modules/electron/path.txt"
+    cp gui/package-lock.json "$GUI_FIX/gui/"
+    printf '{"name":"electron","version":"39.8.10"}\n' > "$GUI_FIX/gui/node_modules/electron/package.json"
+    : > "$HTZ_STUB_MUTATIONS"
+    PATH="$GUI_FIX/bin:$PATH" ELECTRON_OVERRIDE_DIST_PATH="$GUI_FIX/custom" \
+        bash "$GUI_FIX/htotheizzo-gui.sh" > /dev/null 2>&1 || true
+    grep -q '^node ' "$HTZ_STUB_MUTATIONS" && fails+=" override-downloaded"
+    grep -q '^npm ci' "$HTZ_STUB_MUTATIONS" && fails+=" override-reinstalled"
+    : > "$HTZ_STUB_MUTATIONS"
+
+    # A tree that still holds the Electron an older lock file named (what
+    # git pull leaves on a machine that already has the GUI installed)
+    local want
+    want=$(jq -r '.packages["node_modules/electron"].version' gui/package-lock.json)
+    make_gui_fixture
+    cp gui/package-lock.json "$GUI_FIX/gui/"
+    printf '{"name":"electron","version":"%s"}\n' "$want" > "$GUI_FIX/gui/node_modules/electron/package.json"
+    : > "$HTZ_STUB_MUTATIONS"
+    out=$(run_gui_fixture) || fails+=" exit3=$?"
+    grep -q '^npm ci' "$HTZ_STUB_MUTATIONS" && fails+=" current-tree-reinstalled"
+    printf '{"name":"electron","version":"39.8.10"}\n' > "$GUI_FIX/gui/node_modules/electron/package.json"
+    : > "$HTZ_STUB_MUTATIONS"
+    out=$(run_gui_fixture) || fails+=" exit4=$?"
+    [[ "$(head -1 "$HTZ_STUB_MUTATIONS")" == "npm ci" ]] \
+        || fails+=" stale-not-reinstalled[$(tr '\n' '|' < "$HTZ_STUB_MUTATIONS")]"
+    [[ "$out" == *"Electron 39.8.10 is installed but the lock file wants $want"* ]] || fails+=" no-log[$out]"
+    : > "$HTZ_STUB_MUTATIONS"
+
     if [[ -z "$fails" ]]; then
-        log_pass "Only a tree without the binary is reinstalled"
+        log_pass "Only a tree without the binary runs the Electron installer; a stale one is reinstalled"
     else
         log_fail "GUI broken install:$fails"
     fi
