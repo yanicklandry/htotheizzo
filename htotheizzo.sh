@@ -22,9 +22,10 @@ SUDO_SKIPPED_COUNT=0
 # only warn and go on.
 OFFLINE_RUN=0
 
-# 1 once a brew upgrade hit its time limit: the cache scrubs (brew cleanup -s,
-# --prune=all) are skipped that run, so the next run resumes the downloads
-# instead of starting them over and timing out at the same point.
+# 1 once a brew upgrade stopped part-way (time limit or Ctrl-C): that run
+# does a plain brew cleanup (old versions only) instead of the scrubs
+# (brew cleanup -s, --prune=all), so the next run reuses the finished
+# downloads instead of starting over and timing out at the same point.
 BREW_UPGRADE_TIMED_OUT=0
 
 # Time limits (seconds) for the Homebrew upgrade steps, so a stalled download
@@ -656,7 +657,8 @@ _kill_tree() {  # pid
   while (( ${#queue[@]} > 0 )); do
     p="${queue[0]}"
     queue=("${queue[@]:1}")
-    kill -STOP "$p" 2>/dev/null || continue
+    # Not allowed to pause it (another user's process): still walk its children
+    kill -STOP "$p" 2>/dev/null || true
     all+=("$p")
     while IFS= read -r child; do
       [[ -n "$child" ]] && queue+=("$child")
@@ -685,7 +687,8 @@ _kill_tree() {  # pid
 # and KILL 30s after TERM); without either, a bash loop does the same job.
 # A caller that sets _limit_foreground=1 (someone at the terminal) keeps the
 # command in the terminal's process group, so Ctrl-C and password prompts
-# work; only the command itself is then timed out, and without a timeout tool
+# work; only the command itself is then timed out (its children may live on,
+# so capture its output into a file, not $(...)), and without a timeout tool
 # there is no limit (the person there can stop it).
 # Usage: _run_with_limit <seconds> <command> [args...]
 _run_with_limit() {
@@ -884,7 +887,7 @@ clean_dev_caches() {
   # Homebrew: remove all cached downloads, not just old ones (unless an
   # upgrade timed out this run: the next run resumes those downloads)
   if _dev_tool_present brew && (( BREW_UPGRADE_TIMED_OUT == 1 )); then
-    log "Homebrew cache kept: an upgrade timed out, so the next run resumes its downloads"
+    log "Homebrew cache kept: an upgrade stopped part-way, so the next run reuses its downloads"
   elif _dev_tool_present brew; then
     log "Homebrew cache: $(_path_size "$(brew --cache 2>/dev/null)")"
     maybe_run "brew cleanup --prune=all" && cleaned+=("brew") || log "Warning: brew cleanup --prune=all failed"
@@ -1436,6 +1439,13 @@ update_linux() {
     update_appimage
     update_bun
   fi
+  # Homebrew before the cache clean (as on macOS), so the clean knows
+  # whether an upgrade stopped part-way
+  if command_exists brew; then
+    log "Updating Homebrew..."
+    update_homebrew
+  fi
+
   clean_logs
   if should_run browser_caches; then
     clean_browser_caches
@@ -1446,11 +1456,6 @@ update_linux() {
     clean_dev_caches
   else
     log "Skipped dev_caches"
-  fi
-
-  if command_exists brew; then
-    log "Updating Homebrew..."
-    update_homebrew
   fi
 }
 
@@ -1640,12 +1645,18 @@ _brew_upgrades() {  # with_casks
     if [[ -n "${VERBOSE_MODE:-}" ]]; then
       _mutate_limited "$cask_limit" brew upgrade --cask --greedy || cask_exit_code=$?
     else
-      # Capture cask upgrade output to extract error details
-      cask_output=$(_mutate_limited "$cask_limit" brew upgrade --cask --greedy 2>&1) || cask_exit_code=$?
+      # Capture cask upgrade output to extract error details. Into a file, not
+      # $(...): a child brew leaves running cannot keep the run waiting.
+      local cask_tmp
+      cask_tmp=$(mktemp "${TMPDIR:-/tmp}/htotheizzo-cask.XXXXXX") || cask_tmp=/dev/null
+      _mutate_limited "$cask_limit" brew upgrade --cask --greedy >"$cask_tmp" 2>&1 || cask_exit_code=$?
+      cask_output=$(cat "$cask_tmp" 2>/dev/null || true)
+      [[ "$cask_tmp" == /dev/null ]] || rm -f "$cask_tmp"
     fi
 
+    # Stopped part-way (time limit, or Ctrl-C = 130): keep its downloads
+    if [[ $cask_exit_code -eq 124 || $cask_exit_code -eq 130 ]]; then BREW_UPGRADE_TIMED_OUT=1; fi
     if [[ $cask_exit_code -eq 124 ]]; then
-      BREW_UPGRADE_TIMED_OUT=1
       log "Warning: brew upgrade --cask --greedy timed out after $(_fmt_limit "$cask_limit") and was stopped (limit: HTOTHEIZZO_BREW_CASK_TIMEOUT); going on with the rest of the run"
     fi
     if [[ $cask_exit_code -ne 0 && -n "${VERBOSE_MODE:-}" ]]; then
@@ -1679,10 +1690,14 @@ _brew_upgrades() {  # with_casks
   else
     local _brew_upgrade_log="${TMPDIR:-/tmp}/htotheizzo-brew-upgrade-$(date +%Y%m%d-%H%M%S).log"
     local _brew_upgrade_out
-    _brew_upgrade_out=$(_mutate_limited "$formula_limit" brew upgrade 2>&1) || _brew_upgrade_exit=$?
+    # Into the log file, not $(...): a child brew leaves running cannot keep
+    # the run waiting. Kept only when the upgrade failed.
+    _mutate_limited "$formula_limit" brew upgrade >"$_brew_upgrade_log" 2>&1 || _brew_upgrade_exit=$?
+    _brew_upgrade_out=$(cat "$_brew_upgrade_log" 2>/dev/null || true)
     printf '%s\n' "$_brew_upgrade_out" | grep -E "^(==>|Error:|Warning:|✔|✘)" || true
-    if [[ $_brew_upgrade_exit -ne 0 ]]; then
-      printf '%s\n' "$_brew_upgrade_out" > "$_brew_upgrade_log"
+    if [[ $_brew_upgrade_exit -eq 0 ]]; then
+      rm -f "$_brew_upgrade_log"
+    else
       local _failed_pkgs
       # No "Error:" line (a timeout, a crash) must not end the run (pipefail)
       _failed_pkgs=$(printf '%s\n' "$_brew_upgrade_out" | grep -E "^Error:" | sed 's/^Error: //' | head -5 | tr '\n' '; ' || true)
@@ -1694,8 +1709,8 @@ _brew_upgrades() {  # with_casks
       log "Full brew upgrade log: $_brew_upgrade_log"
     fi
   fi
+  if [[ $_brew_upgrade_exit -eq 124 || $_brew_upgrade_exit -eq 130 ]]; then BREW_UPGRADE_TIMED_OUT=1; fi
   if [[ $_brew_upgrade_exit -eq 124 ]]; then
-    BREW_UPGRADE_TIMED_OUT=1
     log "Warning: brew upgrade timed out after $(_fmt_limit "$formula_limit") and was stopped (limit: HTOTHEIZZO_BREW_FORMULA_TIMEOUT); going on with the rest of the run"
   fi
 }
@@ -1713,25 +1728,28 @@ update_homebrew() {
     _brew_upgrades "$with_casks"
   fi
 
+  # After an upgrade stopped part-way, plain cleanup (old versions only):
+  # -s would also scrub the finished downloads the next run can use
+  local _scrub="-s"
   if (( BREW_UPGRADE_TIMED_OUT == 1 )); then
-    log "Skipped brew cleanup -s: an upgrade timed out, so its downloads are kept for the next run to resume"
-  else
-    local _cleanup_out _cleanup_exit=0
-    _cleanup_out=$(mutate brew cleanup -s 2>&1) || _cleanup_exit=$?
-    printf '%s\n' "$_cleanup_out"
-    if [[ $_cleanup_exit -ne 0 ]]; then
-      if printf '%s\n' "$_cleanup_out" | grep -q "Permission denied"; then
-        local _bad_path
-        _bad_path=$(printf '%s\n' "$_cleanup_out" | grep -A1 "Fix your permissions on:" | tail -1 | tr -d ' ')
-        log "Warning: brew cleanup failed (permission denied)"
-        if [[ -n "${_bad_path:-}" ]]; then
-          log "Fix: sudo chown -R \$(whoami) $_bad_path"
-        else
-          log "Fix: sudo chown -R \$(whoami) /opt/homebrew"
-        fi
+    _scrub=""
+    log "brew cleanup without -s: an upgrade stopped part-way, so its finished downloads are kept for the next run"
+  fi
+  local _cleanup_out _cleanup_exit=0
+  _cleanup_out=$(mutate brew cleanup ${_scrub:+"$_scrub"} 2>&1) || _cleanup_exit=$?
+  printf '%s\n' "$_cleanup_out"
+  if [[ $_cleanup_exit -ne 0 ]]; then
+    if printf '%s\n' "$_cleanup_out" | grep -q "Permission denied"; then
+      local _bad_path
+      _bad_path=$(printf '%s\n' "$_cleanup_out" | grep -A1 "Fix your permissions on:" | tail -1 | tr -d ' ')
+      log "Warning: brew cleanup failed (permission denied)"
+      if [[ -n "${_bad_path:-}" ]]; then
+        log "Fix: sudo chown -R \$(whoami) $_bad_path"
       else
-        log "Warning: brew cleanup failed"
+        log "Fix: sudo chown -R \$(whoami) /opt/homebrew"
       fi
+    else
+      log "Warning: brew cleanup failed"
     fi
   fi
   mutate brew autoremove || log "Warning: brew autoremove failed"
@@ -2675,13 +2693,13 @@ update() {
     echo "Moving on..."
   fi
 
-  # Everything from here to the summary downloads. Offline, only its daily
-  # local cleanups run (containers, uv cache prune); the tool-specific ones
-  # (npm cache verify, cargo cache, composer, gem, rvm) and the weekly cache
-  # cleans wait for the next online run.
+  # Everything from here to the summary downloads. Offline, only the uv cache
+  # prune from it runs. The container prune waits for the next online run (it
+  # deletes images that could not be pulled again until then), and so do the
+  # tool-specific cleanups (npm cache verify, cargo cache, composer, gem, rvm)
+  # and the weekly cache cleans.
   if (( OFFLINE_RUN == 1 )); then
-    log "Skipped (offline): self-update, VS Code extensions, Claude Code, GSD and the shell, language and dev tool updates"
-    clean_containers
+    log "Skipped (offline): self-update, VS Code extensions, Claude Code, GSD, the shell, language and dev tool updates, and the container prune"
     if command_exists uv; then
       progress "Pruning uv cache"
       _uv_cache prune
@@ -3229,8 +3247,7 @@ update() {
   finish_run
 }
 
-# Container cleanup (Docker Desktop, OrbStack, Podman). Local only, so it also
-# runs in an offline run.
+# Container cleanup (Docker Desktop, OrbStack, Podman)
 clean_containers() {
   if command_exists docker; then
     # Check if Docker daemon is actually running

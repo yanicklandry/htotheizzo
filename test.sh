@@ -2667,7 +2667,8 @@ test_offline_unattended_skips_downloads() {
     local w
     for w in "Would run: brew upgrade" "Would run: npm install" "Would run: mas upgrade" \
              "Would run: pod repo update" "Would run: rustup update" "gem update" \
-             "Updating Sparkle apps" "Updating Claude Code CLI" "Would run: brew bundle install"; do
+             "Updating Sparkle apps" "Updating Claude Code CLI" "Would run: brew bundle install" \
+             "Would run: docker system prune"; do
         [[ "$out" == *"$w"* ]] && fails+=" ran[$w]"
     done
     for w in "brew outdated" "npm outdated" "softwareupdate --list" "pip freeze"; do
@@ -2680,7 +2681,7 @@ test_offline_unattended_skips_downloads() {
     done
     # Local work still ran
     for w in "Would run: brew cleanup -s" "Would run: brew autoremove" "Would run: brew doctor" \
-             "Would run: docker system prune" "Would run: uv cache prune" \
+             "Would run: uv cache prune" \
              "Checking disk space" "Checking system uptime"; do
         [[ "$out" == *"$w"* ]] || fails+=" missing[$w]"
     done
@@ -2800,6 +2801,7 @@ test_network_probe_no_false_negative() {
 # $STUB_BREW_CALLS. STUB_BREW_MODE:
 #   hang     both upgrades start a child and wait 20s (a stalled download);
 #            every pid goes to $STUB_BREW_PIDS so the test can look for leftovers
+#   hangcask only the cask upgrade hangs
 #   dupfail  the cask upgrade fails and names each cask twice, as brew does
 make_brew_limit_stub() {  # bin_dir
     mkdir -p "$1"
@@ -2809,7 +2811,8 @@ echo "brew $*" >> "${STUB_BREW_CALLS:-/dev/null}"
 case "$*" in
   "upgrade --cask --greedy"|upgrade)
     case "${STUB_BREW_MODE:-}" in
-      hang)
+      hang|hangcask)
+        [[ "$STUB_BREW_MODE" == hangcask && "$*" == upgrade ]] && exit 0
         echo $$ >> "$STUB_BREW_PIDS"
         sleep 20 & echo $! >> "$STUB_BREW_PIDS"
         sleep 20 & echo $! >> "$STUB_BREW_PIDS"
@@ -2834,15 +2837,22 @@ STUB
 
 # Real (non-mock) only_brew run, sudo skipped, with the brew stub in front.
 # stdin is not a terminal, as under launchd (from a terminal, brew upgrades
-# would run in the foreground mode).
+# would run in the foreground mode). FIXTURE_TTY=1: run it in a terminal
+# made by script(1) instead, as a person would.
 run_brew_limit_fixture() {  # fixture_dir [env assignments...]
     local fx="$1"
     shift
     (
         # shellcheck disable=SC2163  # each argument is a NAME=value to export
         export "$@"
-        PATH="$fx/bin:$PATH" SKIP_SUDO=1 skip_file_logging=1 only_brew=1 \
-            STUB_BREW_CALLS="$fx/calls" STUB_BREW_PIDS="$fx/pids" htz </dev/null
+        export PATH="$fx/bin:$PATH" SKIP_SUDO=1 skip_file_logging=1 only_brew=1 \
+            STUB_BREW_CALLS="$fx/calls" STUB_BREW_PIDS="$fx/pids"
+        if [[ -n "${FIXTURE_TTY:-}" ]]; then
+            assert_safe_env
+            /usr/bin/script -q /dev/null "${HTZ_SCRIPT:-./htotheizzo.sh}" </dev/null | tr -d '\r'
+        else
+            htz </dev/null
+        fi
     )
 }
 
@@ -2850,35 +2860,51 @@ test_brew_upgrade_time_limit() {
     TESTS_RUN=$((TESTS_RUN + 1))
     log_test "A hanging brew upgrade is stopped at its limit; the run goes on"
 
-    local fx="$TEST_DIR/brew-limit" fails="" out rc start took label dir pid verbose
+    local fx="$TEST_DIR/brew-limit" fails="" out rc start took label dir pid verbose mode
     make_brew_limit_stub "$fx/bin"
     dir=$(real_timeout_dir)
-    for label in bash-fallback verbose timeout-tool; do
-        verbose=""
+    local tty
+    # terminal: a person's run; only brew itself is stopped, its children
+    # live on, and the run must not wait for them
+    for label in bash-fallback verbose cask-only timeout-tool terminal; do
+        verbose="" mode=hang tty=""
         [[ "$label" == verbose ]] && verbose=1
-        if [[ "$label" == timeout-tool ]]; then
+        [[ "$label" == cask-only ]] && mode=hangcask
+        [[ "$label" == terminal ]] && tty=1
+        if [[ "$label" == timeout-tool || "$label" == terminal ]]; then
             [[ -n "$dir" ]] || continue
+            [[ -z "$tty" || -x /usr/bin/script ]] || continue
             mkdir -p "$fx/bin" && ln -sf "$dir"/* "$fx/bin/"
         fi
         : > "$fx/calls"; : > "$fx/pids"
         start=$SECONDS
-        out=$(run_brew_limit_fixture "$fx" STUB_BREW_MODE=hang "VERBOSE_MODE=$verbose" \
+        # only_dev_caches too: its Homebrew cache prune must also hold off
+        out=$(run_brew_limit_fixture "$fx" "STUB_BREW_MODE=$mode" "VERBOSE_MODE=$verbose" "FIXTURE_TTY=$tty" only_dev_caches=1 \
             HTOTHEIZZO_BREW_CASK_TIMEOUT=2 HTOTHEIZZO_BREW_FORMULA_TIMEOUT=2 2>&1) && rc=0 || rc=$?
         took=$((SECONDS - start))
         [[ $rc -eq 0 ]] || fails+=" $label:exit=$rc"
-        (( took < 25 )) || fails+=" $label:took=${took}s"
+        # Two 2s limits take about 6s; the children sleep 20s, so a run that
+        # waited for them takes 20s or more
+        (( took < 15 )) || fails+=" $label:took=${took}s"
         [[ "$out" =~ \ [0-9]+\.\ Warning:\ brew\ upgrade\ --cask\ --greedy\ timed\ out\ after\ 2s ]] || fails+=" $label:no-cask-timeout"
-        [[ "$out" =~ \ [0-9]+\.\ Warning:\ brew\ upgrade\ timed\ out\ after\ 2s ]] || fails+=" $label:no-formula-timeout"
+        if [[ "$mode" == hangcask ]]; then
+            [[ "$out" == *"Warning: brew upgrade timed out"* ]] && fails+=" $label:formula-timed-out"
+        else
+            [[ "$out" =~ \ [0-9]+\.\ Warning:\ brew\ upgrade\ timed\ out\ after\ 2s ]] || fails+=" $label:no-formula-timeout"
+        fi
         [[ "$out" == *"Warning: brew upgrade failed"* || "$out" == *"Warning: brew cask upgrade failed"$'\n'* ]] && fails+=" $label:also-failed"
-        # The run goes on, but keeps the downloads for the next run to resume
-        grep -q "^brew cleanup" "$fx/calls" && fails+=" $label:scrubbed-downloads"
-        [[ "$out" == *"Skipped brew cleanup -s: an upgrade timed out"* ]] || fails+=" $label:no-kept-note"
+        # The run goes on: plain cleanup (old versions), finished downloads kept
+        grep -qx "brew cleanup" "$fx/calls" || fails+=" $label:no-plain-cleanup"
+        grep -qE "^brew cleanup (-s|--prune)" "$fx/calls" && fails+=" $label:scrubbed-downloads"
+        [[ "$out" == *"brew cleanup without -s: an upgrade stopped part-way"* ]] || fails+=" $label:no-kept-note"
+        [[ "$out" == *"Homebrew cache kept: an upgrade stopped part-way"* ]] || fails+=" $label:dev-caches-pruned"
         grep -q "^brew autoremove" "$fx/calls" || fails+=" $label:no-autoremove-after"
         grep -q "^brew doctor" "$fx/calls" || fails+=" $label:no-doctor-after"
-        [[ $(wc -l < "$fx/pids") -ge 6 ]] || fails+=" $label:hang-not-started"
+        [[ $(wc -l < "$fx/pids") -ge 3 ]] || fails+=" $label:hang-not-started"
         while read -r pid; do
             if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
-                fails+=" $label:left-running[$pid]"
+                # In a terminal run only brew is stopped: its children may stay
+                [[ -n "$tty" ]] || fails+=" $label:left-running[$pid]"
                 kill -9 "$pid" 2>/dev/null || true
             fi
         done < "$fx/pids"
@@ -2894,7 +2920,7 @@ test_brew_upgrade_time_limit() {
     rm -rf "$fx"
 
     if [[ -z "$fails" ]]; then
-        log_pass "Both upgrades stopped after 2s with a warning each (also verbose), nothing left running, downloads kept, doctor still ran"
+        log_pass "Upgrades stopped after 2s with a warning each (also verbose, cask only), nothing left running, downloads kept, doctor still ran"
     else
         log_fail "brew time limit:$fails"
     fi
@@ -2928,6 +2954,11 @@ test_run_with_limit_exit_codes() {
     FAKE_WAIT=0 FAKE_RC=137 _run_with_limit 5 true </dev/null && rc=0 || rc=$?
     [[ $rc -eq 137 ]] || fails+=" early-137=$rc"
 
+    # Someone at the terminal: the command stays in the foreground group
+    : > "$bin/calls"
+    _limit_foreground=1 _run_with_limit 1 true </dev/null && rc=0 || rc=$?
+    grep -q "^gtimeout --foreground -k 30 1 true$" "$bin/calls" || fails+=" no-foreground[$(tr '\n' '|' < "$bin/calls")]"
+
     rm -f "$bin/gtimeout"; hash -r; : > "$bin/calls"
     FAKE_RC=3 _run_with_limit 5 true </dev/null && rc=0 || rc=$?
     [[ $rc -eq 3 ]] || fails+=" command-status=$rc"
@@ -2938,20 +2969,59 @@ test_run_with_limit_exit_codes() {
     local pidfile="$bin/pids" start=$SECONDS pid
     _run_with_limit 1 bash -c 'sleep 30 & echo $! > "$1"; sleep 30' _ "$pidfile" </dev/null && rc=0 || rc=$?
     [[ $rc -eq 124 ]] || fails+=" fallback=$rc"
-    (( SECONDS - start < 10 )) || fails+=" fallback-slow"
+    # TERM then CONT: done in about the limit, not after the 5s KILL wait
+    (( SECONDS - start < 4 )) || fails+=" fallback-slow=$((SECONDS - start))s"
     pid=$(cat "$pidfile" 2>/dev/null || true)
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
         fails+=" fallback-left-child"
         kill -9 "$pid" 2>/dev/null || true
     fi
 
+    # No tool and someone at the terminal: no limit (they can stop it)
+    start=$SECONDS
+    _limit_foreground=1 _run_with_limit 1 sleep 2 </dev/null && rc=0 || rc=$?
+    [[ $rc -eq 0 && $((SECONDS - start)) -ge 2 ]] || fails+=" foreground-no-tool=$rc"
+
     PATH="$saved"
     hash -r
     rm -rf "$bin"
     if [[ -z "$fails" ]]; then
-        log_pass "gtimeout first, 137 after the limit => 124, early 137 kept, fallback stops the tree"
+        log_pass "gtimeout first, 137 after the limit => 124, early 137 kept, --foreground when asked, fallback stops the tree"
     else
         log_fail "_run_with_limit:$fails"
+    fi
+}
+
+# _mutate_limited picks the foreground mode only with a terminal and without
+# --unattended. Runs under script(1) for a real terminal; skips without it.
+test_brew_limit_foreground_choice() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "Brew upgrades use the foreground mode only in an attended terminal run"
+
+    if [[ ! -x /usr/bin/script ]]; then
+        log_skip "Foreground choice: no script(1) to provide a terminal"
+        return
+    fi
+    local drv="$TEST_DIR/fg-choice.sh" fails="" out
+    # shellcheck disable=SC2016  # the $ lines expand in the driver, not here
+    {
+        echo 'set -euo pipefail; MOCK_MODE=""; UNATTENDED="${UNATTENDED:-}"'
+        sed -n '/^_mutate_limited() {/,/^}/p' htotheizzo.sh
+        echo '_run_with_limit() { echo "fg=[${_limit_foreground:-}]"; }'
+        echo '_mutate_limited 5 brew upgrade'
+    } > "$drv"
+    out=$(UNATTENDED='' /usr/bin/script -q /dev/null bash "$drv" </dev/null 2>&1 | tr -d '\r') || true
+    [[ "$out" == *"fg=[1]"* ]] || fails+=" terminal-attended[$out]"
+    out=$(UNATTENDED=1 /usr/bin/script -q /dev/null bash "$drv" </dev/null 2>&1 | tr -d '\r') || true
+    [[ "$out" == *"fg=[]"* ]] || fails+=" terminal-unattended[$out]"
+    out=$(UNATTENDED='' bash "$drv" </dev/null 2>&1) || true
+    [[ "$out" == *"fg=[]"* ]] || fails+=" no-terminal[$out]"
+    rm -f "$drv"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Foreground with a terminal; full limit under --unattended or without a terminal"
+    else
+        log_fail "Foreground choice:$fails"
     fi
 }
 
@@ -3013,6 +3083,7 @@ run_offline_guard_tests() {
     test_network_probe_no_false_negative
     test_brew_upgrade_time_limit
     test_run_with_limit_exit_codes
+    test_brew_limit_foreground_choice
     test_cask_failure_names_once
     test_sparkle_filter_without_brew_section
 }
