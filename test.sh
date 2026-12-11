@@ -50,7 +50,7 @@ STUB_TOOLS=(
   diskutil purge dscacheutil launchctl xcode-select xcodebuild xcrun simctl
   pod security curl wget ssh scp rsync git plutil crontab tccutil pmset
   networksetup systemsetup shortcuts say notify-send nohup caffeinate
-  codesign sqlite3 csreq
+  codesign sqlite3 csreq ping
 )
 
 # Plain utilities test.sh and htotheizzo.sh need for real (they only read,
@@ -136,7 +136,8 @@ case "$call" in
   "launchctl print"*|"launchctl list"*) exit 1 ;;
   "osascript -e application \""*"\" is running") echo false; exit 0 ;;
   "security find-generic-password"*) exit 44 ;;
-  "curl -fsS --max-time 5 -o /dev/null "*) exit 7 ;;
+  "curl -fsS "*"-o /dev/null https://"*) exit "${STUB_CURL_EXIT:-7}" ;;
+  "ping "*) exit "${STUB_PING_EXIT:-2}" ;;
   "snap refresh --list"*|"snap list"*|"apt-get -s "*|"flatpak list"*) exit 0 ;;
   "pmset -g"*) echo "Now drawing from 'AC Power'"; exit 0 ;;
   "codesign --verify"*|"sqlite3 -readonly"*) exit 1 ;;
@@ -660,7 +661,7 @@ load_cleanup_helpers() {
     : > "$CLEANUP_LOG"
     SUITE_LOG_FN=$(declare -f log)
     log() { echo "$1" >> "$CLEANUP_LOG"; }
-    eval "$(sed -n '/^_path_size() {/,/^}/p; /^_run_cleanup() {/,/^}/p' htotheizzo.sh)"
+    eval "$(sed -n '/^_path_size() {/,/^}/p; /^_kill_tree() {/,/^}/p; /^_run_with_limit() {/,/^}/p; /^_run_cleanup() {/,/^}/p' htotheizzo.sh)"
 }
 
 # Put the suite's own log() back after a helper test
@@ -2394,6 +2395,329 @@ print_summary() {
 }
 
 # ============================================================================
+# OFFLINE GUARD AND BREW TIME LIMITS
+# ============================================================================
+
+# Directory with a link to this machine's real gtimeout or timeout, for tests
+# that need one (the stub PATH has neither). Prints nothing when there is none.
+real_timeout_dir() {
+    local dir="$TEST_DIR/timeout-real" t src
+    for t in gtimeout timeout; do
+        for src in "/opt/homebrew/bin/$t" "/usr/local/bin/$t" "/usr/bin/$t" "/bin/$t"; do
+            if [[ -x "$src" ]]; then
+                mkdir -p "$dir"
+                ln -sf "$src" "$dir/$t"
+                echo "$dir"
+                return 0
+            fi
+        done
+    done
+}
+
+# test_timeout_functionality with the machine's real timeout tool in front of
+# the stub PATH; still a visible skip on a machine without one
+test_timeout_functionality_real() {
+    local dir saved="$PATH"
+    dir=$(real_timeout_dir)
+    if [[ -n "$dir" ]]; then PATH="$dir:$PATH"; fi
+    test_timeout_functionality
+    PATH="$saved"
+}
+
+# Full mock run with Homebrew and the other tools left on (stubs), so the
+# offline guard has downloads to skip. Usage: run_mock_full [args] > log 2>&1
+run_mock_full() {
+    MOCK_MODE=1 skip_file_logging=1 skip_battery_check=1 htz --mock "$@"
+}
+
+test_offline_unattended_skips_downloads() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "Unattended run with no network: downloads skipped, local work and summary kept"
+
+    local out rc fails="" mutations_before
+    : > "$HTZ_STUB_LOG"
+    mutations_before=$(wc -l < "$HTZ_STUB_MUTATIONS")
+    out=$(STUB_PING_EXIT=2 STUB_CURL_EXIT=28 run_mock_full --unattended 2>&1) && rc=0 || rc=$?
+    [[ $rc -eq 0 ]] || fails+=" exit=$rc"
+    [[ "$out" == *"Updates completed with"* ]] || fails+=" no-summary"
+    local said
+    said=$(grep -cE '^  [0-9]+\. Warning: Network check failed, so this unattended run skipped every download' <<< "$out" || true)
+    [[ "$said" == 1 ]] || fails+=" offline-warning-in-summary=$said"
+    [[ "$out" == *"Updates may fail without internet connection"* ]] && fails+=" interactive-warning"
+    [[ "$out" == *"offline, downloads skipped"* ]] || fails+=" no-offline-notification"
+    # Downloads: none ran, each said once that it was skipped
+    local w
+    for w in "Would run: brew upgrade" "Would run: npm install" "Would run: mas upgrade" \
+             "Would run: pod repo update" "Would run: rustup update" "Would run: gem update" \
+             "Would update Sparkle app" "Updating Claude Code CLI"; do
+        [[ "$out" == *"$w"* ]] && fails+=" ran[$w]"
+    done
+    for w in "brew outdated" "npm outdated" "softwareupdate --list" "pip freeze"; do
+        grep -q "^$w" "$HTZ_STUB_LOG" && fails+=" probed[$w]"
+    done
+    for w in "brew outdated and brew upgrade" "softwareupdate" "Mac App Store updates" \
+             "antares self-update" "Sparkle app updates" "update size estimate" \
+             "self-update, VS Code extensions, Claude Code, GSD"; do
+        [[ "$out" == *"Skipped (offline): $w"* ]] || fails+=" not-said[$w]"
+    done
+    # Local work still ran
+    for w in "Would run: brew cleanup -s" "Would run: brew autoremove" "Would run: brew doctor" \
+             "Checking disk space" "Checking system uptime"; do
+        [[ "$out" == *"$w"* ]] || fails+=" missing[$w]"
+    done
+    [[ "$(wc -l < "$HTZ_STUB_MUTATIONS")" == "$mutations_before" ]] || fails+=" mock-mutated"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Downloads skipped and named once; cleanup, brew doctor and the summary still ran"
+    else
+        log_fail "Offline unattended run:$fails"
+    fi
+}
+
+test_offline_interactive_and_online_unchanged() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "No network in an interactive run, or network in an unattended run: downloads still run"
+
+    local out rc fails=""
+    out=$(STUB_PING_EXIT=2 STUB_CURL_EXIT=28 run_mock_full 2>&1) && rc=0 || rc=$?
+    [[ $rc -eq 0 ]] || fails+=" interactive-exit=$rc"
+    [[ "$out" == *"Warning: Network connectivity check failed. Updates may fail without internet connection."* ]] || fails+=" interactive-no-warning"
+    [[ "$out" == *"Would run: brew upgrade --cask --greedy"* ]] || fails+=" interactive-no-upgrade"
+    [[ "$out" == *"Skipped (offline)"* ]] && fails+=" interactive-skipped"
+
+    out=$(STUB_PING_EXIT=0 run_mock_full --unattended 2>&1) && rc=0 || rc=$?
+    [[ $rc -eq 0 ]] || fails+=" online-exit=$rc"
+    [[ "$out" == *"Network connectivity: OK"* ]] || fails+=" online-not-ok"
+    [[ "$out" == *"Would run: brew upgrade --cask --greedy"* ]] || fails+=" online-no-upgrade"
+    [[ "$out" == *"Skipped (offline)"* || "$out" == *"Warning: Network"* ]] && fails+=" online-skipped"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Interactive offline run warns and goes on; online unattended run upgrades"
+    else
+        log_fail "Network guard scope:$fails"
+    fi
+}
+
+# ping and curl that behave like a Mac in mainland China: a ping reply takes
+# longer than 5 ms (macOS ping -W is in milliseconds), Google is blocked,
+# Apple and GitHub answer. STUB_ICMP_BLOCKED=1: no ping reply at all.
+make_china_net_stubs() {  # bin_dir calls_file
+    mkdir -p "$1"
+    cat > "$1/ping" <<STUB
+#!/bin/bash
+echo "ping \$*" >> "$2"
+[[ -n "\${STUB_ICMP_BLOCKED:-}" ]] && exit 2
+args=" \$* "
+[[ "\$args" == *" -t "* ]] && exit 0
+exit 2
+STUB
+    cat > "$1/curl" <<STUB
+#!/bin/bash
+echo "curl \$*" >> "$2"
+case "\$*" in *google*) exit 28 ;; esac
+exit 0
+STUB
+    chmod +x "$1/ping" "$1/curl"
+}
+
+test_network_probe_no_false_negative() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "Network probe: a slow ping or a blocked Google is still a working network"
+
+    if [[ "$OSTYPE" != darwin* ]]; then
+        log_skip "Network probe: macOS ping semantics only"
+        return
+    fi
+    local fx="$TEST_DIR/china-net" calls="$TEST_DIR/china-net/calls" out fails="" line n
+    make_china_net_stubs "$fx/bin" "$calls"
+
+    : > "$calls"
+    # shellcheck disable=SC2119  # no arguments: a default fast run
+    out=$(PATH="$fx/bin:$PATH" run_htotheizzo_fast 2>&1) || fails+=" slow-ping-exit"
+    [[ "$out" == *"Network connectivity: OK"* ]] || fails+=" slow-ping-not-ok"
+
+    : > "$calls"
+    # shellcheck disable=SC2119  # no arguments: a default fast run
+    out=$(PATH="$fx/bin:$PATH" STUB_ICMP_BLOCKED=1 run_htotheizzo_fast 2>&1) || fails+=" no-icmp-exit"
+    [[ "$out" == *"Network connectivity: OK"* ]] || fails+=" no-icmp-not-ok"
+    # Every probe is bounded
+    n=0
+    while IFS= read -r line; do
+        n=$((n + 1))
+        case "$line" in
+            "ping "*) [[ " $line " =~ \ -t\ [1-9]\  ]] || fails+=" unbounded[$line]" ;;
+            "curl "*) [[ " $line " =~ \ --max-time\ [1-9]\  ]] || fails+=" unbounded[$line]" ;;
+        esac
+    done < "$calls"
+    (( n >= 1 && n <= 4 )) || fails+=" probes=$n"
+    rm -rf "$fx"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Slow ping and blocked Google both count as online; every probe has a time limit"
+    else
+        log_fail "Network probe:$fails"
+    fi
+}
+
+# brew for the time-limit and cask-warning tests; every call is appended to
+# $STUB_BREW_CALLS. STUB_BREW_MODE:
+#   hang     both upgrades start a child and wait 20s (a stalled download);
+#            every pid goes to $STUB_BREW_PIDS so the test can look for leftovers
+#   dupfail  the cask upgrade fails and names each cask twice, as brew does
+make_brew_limit_stub() {  # bin_dir
+    mkdir -p "$1"
+    cat > "$1/brew" <<'STUB'
+#!/bin/bash
+echo "brew $*" >> "${STUB_BREW_CALLS:-/dev/null}"
+case "$*" in
+  "upgrade --cask --greedy"|upgrade)
+    case "${STUB_BREW_MODE:-}" in
+      hang)
+        echo $$ >> "$STUB_BREW_PIDS"
+        sleep 20 & echo $! >> "$STUB_BREW_PIDS"
+        sleep 20 & echo $! >> "$STUB_BREW_PIDS"
+        wait
+        ;;
+      dupfail)
+        [[ "$*" == upgrade ]] && exit 0
+        echo "Error: Cask 'notion' download failed: Operation timed out"
+        echo "Error: Cask 'lm-studio' download failed: Operation timed out"
+        echo "Error: Problems with multiple casks:"
+        echo "Cask 'notion': Download failed"
+        echo "Cask 'lm-studio': Download failed"
+        exit 1
+        ;;
+    esac
+    ;;
+esac
+exit 0
+STUB
+    chmod +x "$1/brew"
+}
+
+# Real (non-mock) only_brew run, sudo skipped, with the brew stub in front
+run_brew_limit_fixture() {  # fixture_dir [env assignments...]
+    local fx="$1"
+    shift
+    (
+        # shellcheck disable=SC2163  # each argument is a NAME=value to export
+        export "$@"
+        PATH="$fx/bin:$PATH" SKIP_SUDO=1 skip_file_logging=1 only_brew=1 \
+            STUB_BREW_CALLS="$fx/calls" STUB_BREW_PIDS="$fx/pids" htz
+    )
+}
+
+test_brew_upgrade_time_limit() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "A hanging brew upgrade is stopped at its limit; the run goes on"
+
+    local fx="$TEST_DIR/brew-limit" fails="" out rc start took label dir pid
+    make_brew_limit_stub "$fx/bin"
+    dir=$(real_timeout_dir)
+    for label in bash-fallback timeout-tool; do
+        if [[ "$label" == timeout-tool ]]; then
+            [[ -n "$dir" ]] || continue
+            mkdir -p "$fx/bin" && ln -sf "$dir"/* "$fx/bin/"
+        fi
+        : > "$fx/calls"; : > "$fx/pids"
+        start=$SECONDS
+        out=$(run_brew_limit_fixture "$fx" STUB_BREW_MODE=hang \
+            HTOTHEIZZO_BREW_CASK_TIMEOUT=2 HTOTHEIZZO_BREW_FORMULA_TIMEOUT=2 2>&1) && rc=0 || rc=$?
+        took=$((SECONDS - start))
+        [[ $rc -eq 0 ]] || fails+=" $label:exit=$rc"
+        (( took < 25 )) || fails+=" $label:took=${took}s"
+        [[ "$out" =~ \ [0-9]+\.\ Warning:\ brew\ upgrade\ --cask\ --greedy\ timed\ out\ after\ 2s ]] || fails+=" $label:no-cask-timeout"
+        [[ "$out" =~ \ [0-9]+\.\ Warning:\ brew\ upgrade\ timed\ out\ after\ 2s ]] || fails+=" $label:no-formula-timeout"
+        [[ "$out" == *"Warning: brew upgrade failed"* || "$out" == *"Warning: brew cask upgrade failed"$'\n'* ]] && fails+=" $label:also-failed"
+        grep -q "^brew cleanup -s" "$fx/calls" || fails+=" $label:no-cleanup-after"
+        grep -q "^brew doctor" "$fx/calls" || fails+=" $label:no-doctor-after"
+        [[ $(wc -l < "$fx/pids") -ge 6 ]] || fails+=" $label:hang-not-started"
+        while read -r pid; do
+            if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+                fails+=" $label:left-running[$pid]"
+                kill -9 "$pid" 2>/dev/null || true
+            fi
+        done < "$fx/pids"
+        rm -f "$fx/bin/timeout" "$fx/bin/gtimeout"
+    done
+    [[ -n "$dir" ]] || log "  (no timeout tool on this machine: bash fallback only)"
+
+    # A bad limit falls back to the default, and --help names both settings
+    out=$(MOCK_MODE=1 skip_file_logging=1 only_brew=1 HTOTHEIZZO_BREW_CASK_TIMEOUT=soon htz 2>&1) || fails+=" bad-limit-exit"
+    [[ "$out" == *"HTOTHEIZZO_BREW_CASK_TIMEOUT=soon is not a positive number of seconds; using 1800"* ]] || fails+=" bad-limit-not-said"
+    out=$(htz --help 2>&1) || true
+    [[ "$out" == *"HTOTHEIZZO_BREW_CASK_TIMEOUT"* && "$out" == *"HTOTHEIZZO_BREW_FORMULA_TIMEOUT"* ]] || fails+=" help"
+    rm -rf "$fx"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Both upgrades stopped after 2s with a warning each, nothing left running, cleanup and doctor still ran"
+    else
+        log_fail "brew time limit:$fails"
+    fi
+}
+
+test_cask_failure_names_once() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "A failed cask upgrade names each cask once"
+
+    local fx="$TEST_DIR/brew-dup" out fails=""
+    make_brew_limit_stub "$fx/bin"
+    : > "$fx/calls"
+    out=$(run_brew_limit_fixture "$fx" STUB_BREW_MODE=dupfail 2>&1) || fails+=" exit=$?"
+    [[ "$out" =~ \ [0-9]+\.\ Warning:\ brew\ cask\ upgrade\ failed\ for:\ notion,\ lm-studio$'\n' ]] || fails+=" not-once[$(grep -m1 'cask upgrade failed for' <<< "$out")]"
+    rm -rf "$fx"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Warning lists notion, lm-studio once each"
+    else
+        log_fail "Cask warning:$fails"
+    fi
+}
+
+test_sparkle_filter_without_brew_section() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "Sparkle skips Homebrew cask apps even when the brew section is off"
+
+    local fixture_dir; fixture_dir=$(mktemp -d "$TMPDIR/fixture.XXXXXX")
+    make_sparkle_fixture "$fixture_dir" "CaskApp"
+    make_cask_brew_stub "$fixture_dir/bin"
+    local target="{\"target\": \"$fixture_dir/Applications/CaskApp.app\"}"
+    local fails="" label out
+    local -a extra
+    for label in only-sparkle skip-brew; do
+        case "$label" in
+            only-sparkle) extra=(only_sparkle=1) ;;
+            skip-brew)    extra=(only_sparkle=1 skip_brew=1) ;;
+        esac
+        out=$(
+            export "${extra[@]}" "STUB_CASKS=caskapp other" "STUB_INFO=$target"
+            PATH="$fixture_dir/bin:$PATH" ANTARES_DIR="$fixture_dir/antares" \
+                SPARKLE_APP_DIRS="$fixture_dir/Applications" \
+                HOME="$fixture_dir/home" MOCK_MODE=1 skip_file_logging=1 htz 2>&1
+        ) || fails+=" $label:exit=$?"
+        [[ "$out" == *"already kept current by Homebrew cask: CaskApp"* ]] || fails+=" $label:not-skipped"
+        [[ "$out" == *"[MOCK] Would update Sparkle app: CaskApp"* ]] && fails+=" $label:updated-twice"
+    done
+    rm -rf "$fixture_dir"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Cask app skipped under only_sparkle=1 and skip_brew=1"
+    else
+        log_fail "Sparkle cask filter:$fails"
+    fi
+}
+
+run_offline_guard_tests() {
+    log_section "Offline Guard & Brew Time Limits"
+    test_offline_unattended_skips_downloads
+    test_offline_interactive_and_online_unchanged
+    test_network_probe_no_false_negative
+    test_brew_upgrade_time_limit
+    test_cask_failure_names_once
+    test_sparkle_filter_without_brew_section
+}
+
+# ============================================================================
 # MAIN
 # ============================================================================
 
@@ -2409,12 +2733,14 @@ main() {
     # TEST_ONLY=sudo runs just the unattended-sudo tests (fast iteration);
     # TEST_ONLY=containment just the mock-mode containment tests;
     # TEST_ONLY=tm just the Time Machine doctor tests; TEST_ONLY=gui just the GUI
-    # install and launcher tests
+    # install and launcher tests; TEST_ONLY=offline the offline guard and brew
+    # time limit tests
     case "$test_only" in
         sudo) run_unattended_sudo_tests ;;
         containment) run_containment_tests ;;
         tm) run_time_machine_tests ;;
         gui) run_gui_tests ;;
+        offline) run_offline_guard_tests ;;
     esac
     if [[ -n "$test_only" ]]; then
         cleanup
@@ -2436,7 +2762,7 @@ main() {
     test_cache_find_pattern
     test_cache_deletion
     test_cache_performance
-    test_timeout_functionality
+    test_timeout_functionality_real
     test_timeout_skip_visible
     test_empty_directory
     test_permissions
@@ -2460,6 +2786,7 @@ main() {
     run_unattended_sudo_tests
     run_time_machine_tests
     run_gui_tests
+    run_offline_guard_tests
 
     run_containment_tests
 
