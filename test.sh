@@ -2437,19 +2437,21 @@ test_offline_unattended_skips_downloads() {
     local out rc fails="" mutations_before
     : > "$HTZ_STUB_LOG"
     mutations_before=$(wc -l < "$HTZ_STUB_MUTATIONS")
+    echo 'brew "jq"' > "$HOME/Brewfile"
     out=$(STUB_PING_EXIT=2 STUB_CURL_EXIT=28 run_mock_full --unattended 2>&1) && rc=0 || rc=$?
+    rm -f "$HOME/Brewfile"
     [[ $rc -eq 0 ]] || fails+=" exit=$rc"
     [[ "$out" == *"Updates completed with"* ]] || fails+=" no-summary"
     local said
-    said=$(grep -cE '^  [0-9]+\. Warning: Network check failed, so this unattended run skipped every download' <<< "$out" || true)
+    said=$(grep -cE '^  [0-9]+\. Warning: Network check failed, so this unattended run skips every download' <<< "$out" || true)
     [[ "$said" == 1 ]] || fails+=" offline-warning-in-summary=$said"
     [[ "$out" == *"Updates may fail without internet connection"* ]] && fails+=" interactive-warning"
     [[ "$out" == *"offline, downloads skipped"* ]] || fails+=" no-offline-notification"
     # Downloads: none ran, each said once that it was skipped
     local w
     for w in "Would run: brew upgrade" "Would run: npm install" "Would run: mas upgrade" \
-             "Would run: pod repo update" "Would run: rustup update" "Would run: gem update" \
-             "Would update Sparkle app" "Updating Claude Code CLI"; do
+             "Would run: pod repo update" "Would run: rustup update" "gem update" \
+             "Updating Sparkle apps" "Updating Claude Code CLI" "Would run: brew bundle install"; do
         [[ "$out" == *"$w"* ]] && fails+=" ran[$w]"
     done
     for w in "brew outdated" "npm outdated" "softwareupdate --list" "pip freeze"; do
@@ -2457,11 +2459,12 @@ test_offline_unattended_skips_downloads() {
     done
     for w in "brew outdated and brew upgrade" "softwareupdate" "Mac App Store updates" \
              "antares self-update" "Sparkle app updates" "update size estimate" \
-             "self-update, VS Code extensions, Claude Code, GSD"; do
+             "self-update, VS Code extensions, Claude Code, GSD" "brew bundle install"; do
         [[ "$out" == *"Skipped (offline): $w"* ]] || fails+=" not-said[$w]"
     done
     # Local work still ran
     for w in "Would run: brew cleanup -s" "Would run: brew autoremove" "Would run: brew doctor" \
+             "Would run: docker system prune" "Would run: uv cache prune" \
              "Checking disk space" "Checking system uptime"; do
         [[ "$out" == *"$w"* ]] || fails+=" missing[$w]"
     done
@@ -2485,8 +2488,16 @@ test_offline_interactive_and_online_unchanged() {
     [[ "$out" == *"Would run: brew upgrade --cask --greedy"* ]] || fails+=" interactive-no-upgrade"
     [[ "$out" == *"Skipped (offline)"* ]] && fails+=" interactive-skipped"
 
+    echo 'brew "jq"' > "$HOME/Brewfile"
     out=$(STUB_PING_EXIT=0 run_mock_full --unattended 2>&1) && rc=0 || rc=$?
+    rm -f "$HOME/Brewfile"
     [[ $rc -eq 0 ]] || fails+=" online-exit=$rc"
+    # The steps the offline test expects skipped do run online
+    local w
+    for w in "Would run: brew bundle install" "gem update" "Updating Sparkle apps" \
+             "Would run: mas upgrade" "Would run: pod repo update" "Updating Claude Code CLI"; do
+        [[ "$out" == *"$w"* ]] || fails+=" online-missing[$w]"
+    done
     [[ "$out" == *"Network connectivity: OK"* ]] || fails+=" online-not-ok"
     [[ "$out" == *"Would run: brew upgrade --cask --greedy"* ]] || fails+=" online-no-upgrade"
     [[ "$out" == *"Skipped (offline)"* || "$out" == *"Warning: Network"* ]] && fails+=" online-skipped"
@@ -2501,6 +2512,7 @@ test_offline_interactive_and_online_unchanged() {
 # ping and curl that behave like a Mac in mainland China: a ping reply takes
 # longer than 5 ms (macOS ping -W is in milliseconds), Google is blocked,
 # Apple and GitHub answer. STUB_ICMP_BLOCKED=1: no ping reply at all.
+# STUB_DNS_DOWN=1: no name resolves in time (only a URL with an IP works).
 make_china_net_stubs() {  # bin_dir calls_file
     mkdir -p "$1"
     cat > "$1/ping" <<STUB
@@ -2515,6 +2527,10 @@ STUB
 #!/bin/bash
 echo "curl \$*" >> "$2"
 case "\$*" in *google*) exit 28 ;; esac
+if [[ -n "\${STUB_DNS_DOWN:-}" ]]; then
+  case "\$*" in *"://"[0-9]*) exit 0 ;; esac
+  exit 28
+fi
 exit 0
 STUB
     chmod +x "$1/ping" "$1/curl"
@@ -2549,11 +2565,16 @@ test_network_probe_no_false_negative() {
             "curl "*) [[ " $line " =~ \ --max-time\ [1-9]\  ]] || fails+=" unbounded[$line]" ;;
         esac
     done < "$calls"
-    (( n >= 1 && n <= 4 )) || fails+=" probes=$n"
+    (( n >= 1 && n <= 5 )) || fails+=" probes=$n"
+
+    : > "$calls"
+    # shellcheck disable=SC2119  # no arguments: a default fast run
+    out=$(PATH="$fx/bin:$PATH" STUB_ICMP_BLOCKED=1 STUB_DNS_DOWN=1 run_htotheizzo_fast 2>&1) || fails+=" no-dns-exit"
+    [[ "$out" == *"Network connectivity: OK"* ]] || fails+=" no-icmp-slow-dns-not-ok"
     rm -rf "$fx"
 
     if [[ -z "$fails" ]]; then
-        log_pass "Slow ping and blocked Google both count as online; every probe has a time limit"
+        log_pass "Slow ping, blocked Google and ping blocked with slow DNS all count as online; every probe bounded"
     else
         log_fail "Network probe:$fails"
     fi
@@ -2595,7 +2616,9 @@ STUB
     chmod +x "$1/brew"
 }
 
-# Real (non-mock) only_brew run, sudo skipped, with the brew stub in front
+# Real (non-mock) only_brew run, sudo skipped, with the brew stub in front.
+# stdin is not a terminal, as under launchd (from a terminal, brew upgrades
+# would run in the foreground mode).
 run_brew_limit_fixture() {  # fixture_dir [env assignments...]
     local fx="$1"
     shift
@@ -2603,7 +2626,7 @@ run_brew_limit_fixture() {  # fixture_dir [env assignments...]
         # shellcheck disable=SC2163  # each argument is a NAME=value to export
         export "$@"
         PATH="$fx/bin:$PATH" SKIP_SUDO=1 skip_file_logging=1 only_brew=1 \
-            STUB_BREW_CALLS="$fx/calls" STUB_BREW_PIDS="$fx/pids" htz
+            STUB_BREW_CALLS="$fx/calls" STUB_BREW_PIDS="$fx/pids" htz </dev/null
     )
 }
 
@@ -2611,17 +2634,19 @@ test_brew_upgrade_time_limit() {
     TESTS_RUN=$((TESTS_RUN + 1))
     log_test "A hanging brew upgrade is stopped at its limit; the run goes on"
 
-    local fx="$TEST_DIR/brew-limit" fails="" out rc start took label dir pid
+    local fx="$TEST_DIR/brew-limit" fails="" out rc start took label dir pid verbose
     make_brew_limit_stub "$fx/bin"
     dir=$(real_timeout_dir)
-    for label in bash-fallback timeout-tool; do
+    for label in bash-fallback verbose timeout-tool; do
+        verbose=""
+        [[ "$label" == verbose ]] && verbose=1
         if [[ "$label" == timeout-tool ]]; then
             [[ -n "$dir" ]] || continue
             mkdir -p "$fx/bin" && ln -sf "$dir"/* "$fx/bin/"
         fi
         : > "$fx/calls"; : > "$fx/pids"
         start=$SECONDS
-        out=$(run_brew_limit_fixture "$fx" STUB_BREW_MODE=hang \
+        out=$(run_brew_limit_fixture "$fx" STUB_BREW_MODE=hang "VERBOSE_MODE=$verbose" \
             HTOTHEIZZO_BREW_CASK_TIMEOUT=2 HTOTHEIZZO_BREW_FORMULA_TIMEOUT=2 2>&1) && rc=0 || rc=$?
         took=$((SECONDS - start))
         [[ $rc -eq 0 ]] || fails+=" $label:exit=$rc"
@@ -2629,7 +2654,10 @@ test_brew_upgrade_time_limit() {
         [[ "$out" =~ \ [0-9]+\.\ Warning:\ brew\ upgrade\ --cask\ --greedy\ timed\ out\ after\ 2s ]] || fails+=" $label:no-cask-timeout"
         [[ "$out" =~ \ [0-9]+\.\ Warning:\ brew\ upgrade\ timed\ out\ after\ 2s ]] || fails+=" $label:no-formula-timeout"
         [[ "$out" == *"Warning: brew upgrade failed"* || "$out" == *"Warning: brew cask upgrade failed"$'\n'* ]] && fails+=" $label:also-failed"
-        grep -q "^brew cleanup -s" "$fx/calls" || fails+=" $label:no-cleanup-after"
+        # The run goes on, but keeps the downloads for the next run to resume
+        grep -q "^brew cleanup" "$fx/calls" && fails+=" $label:scrubbed-downloads"
+        [[ "$out" == *"Skipped brew cleanup -s: an upgrade timed out"* ]] || fails+=" $label:no-kept-note"
+        grep -q "^brew autoremove" "$fx/calls" || fails+=" $label:no-autoremove-after"
         grep -q "^brew doctor" "$fx/calls" || fails+=" $label:no-doctor-after"
         [[ $(wc -l < "$fx/pids") -ge 6 ]] || fails+=" $label:hang-not-started"
         while read -r pid; do
@@ -2650,9 +2678,64 @@ test_brew_upgrade_time_limit() {
     rm -rf "$fx"
 
     if [[ -z "$fails" ]]; then
-        log_pass "Both upgrades stopped after 2s with a warning each, nothing left running, cleanup and doctor still ran"
+        log_pass "Both upgrades stopped after 2s with a warning each (also verbose), nothing left running, downloads kept, doctor still ran"
     else
         log_fail "brew time limit:$fails"
+    fi
+}
+
+# _run_with_limit: prefers gtimeout, maps a KILL after the limit (137) to
+# 124, keeps a 137 that came before the limit, and uses the bash fallback
+# (which stops the whole tree) when no timeout tool is on PATH
+test_run_with_limit_exit_codes() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "_run_with_limit exit codes and tool choice"
+
+    local bin="$TEST_DIR/fake-timeout" saved="$PATH" fails="" rc t
+    mkdir -p "$bin"
+    # Fake timeout tools: record how they were called, wait FAKE_WAIT
+    # seconds, exit FAKE_RC
+    for t in gtimeout timeout; do
+        # shellcheck disable=SC2016  # $* and FAKE_* expand in the fake, not here
+        printf '#!/bin/bash\necho "%s $*" >> "%s/calls"\nsleep "${FAKE_WAIT:-0}"\nexit "${FAKE_RC:-0}"\n' "$t" "$bin" > "$bin/$t"
+        chmod +x "$bin/$t"
+    done
+    load_cleanup_helpers
+    restore_suite_log
+    PATH="$bin:$saved"
+
+    : > "$bin/calls"
+    FAKE_WAIT=1 FAKE_RC=137 _run_with_limit 1 true </dev/null && rc=0 || rc=$?
+    [[ $rc -eq 124 ]] || fails+=" kill-after-limit=$rc"
+    grep -q "^gtimeout -k 30 1 true$" "$bin/calls" || fails+=" not-gtimeout[$(tr '\n' '|' < "$bin/calls")]"
+
+    FAKE_WAIT=0 FAKE_RC=137 _run_with_limit 5 true </dev/null && rc=0 || rc=$?
+    [[ $rc -eq 137 ]] || fails+=" early-137=$rc"
+
+    rm -f "$bin/gtimeout"; hash -r; : > "$bin/calls"
+    FAKE_RC=3 _run_with_limit 5 true </dev/null && rc=0 || rc=$?
+    [[ $rc -eq 3 ]] || fails+=" command-status=$rc"
+    grep -q "^timeout -k 30 5 true$" "$bin/calls" || fails+=" not-timeout"
+
+    # No tool: the bash fallback stops a command and the child it started
+    rm -f "$bin/timeout"; hash -r
+    local pidfile="$bin/pids" start=$SECONDS pid
+    _run_with_limit 1 bash -c 'sleep 30 & echo $! > "$1"; sleep 30' _ "$pidfile" </dev/null && rc=0 || rc=$?
+    [[ $rc -eq 124 ]] || fails+=" fallback=$rc"
+    (( SECONDS - start < 10 )) || fails+=" fallback-slow"
+    pid=$(cat "$pidfile" 2>/dev/null || true)
+    if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+        fails+=" fallback-left-child"
+        kill -9 "$pid" 2>/dev/null || true
+    fi
+
+    PATH="$saved"
+    hash -r
+    rm -rf "$bin"
+    if [[ -z "$fails" ]]; then
+        log_pass "gtimeout first, 137 after the limit => 124, early 137 kept, fallback stops the tree"
+    else
+        log_fail "_run_with_limit:$fails"
     fi
 }
 
@@ -2713,6 +2796,7 @@ run_offline_guard_tests() {
     test_offline_interactive_and_online_unchanged
     test_network_probe_no_false_negative
     test_brew_upgrade_time_limit
+    test_run_with_limit_exit_codes
     test_cask_failure_names_once
     test_sparkle_filter_without_brew_section
 }
