@@ -23,10 +23,13 @@ SUDO_SKIPPED_COUNT=0
 OFFLINE_RUN=0
 
 # 1 once a brew upgrade stopped part-way (time limit or Ctrl-C): that run
-# does a plain brew cleanup (old versions only) instead of the scrubs
-# (brew cleanup -s, --prune=all), so the next run reuses the finished
-# downloads instead of starting over and timing out at the same point.
+# skips brew cleanup and the cache prune (even a plain brew cleanup deletes
+# the partial *.incomplete downloads), so the next run resumes the downloads
+# instead of starting over and timing out at the same point. After
+# BREW_STOPPED_RUNS_MAX such runs in a row it cleans up anyway, so the cache
+# cannot grow forever.
 BREW_UPGRADE_TIMED_OUT=0
+BREW_STOPPED_RUNS_MAX=7
 
 # Time limits (seconds) for the Homebrew upgrade steps, so a stalled download
 # cannot hang the run. Override with HTOTHEIZZO_BREW_CASK_TIMEOUT and
@@ -36,7 +39,9 @@ BREW_FORMULA_TIMEOUT_DEFAULT=1800
 # Same for brew bundle install (HTOTHEIZZO_BREW_BUNDLE_TIMEOUT) and for the
 # read-only "outdated" listings: brew outdated, npm outdated in the size
 # estimate (HTOTHEIZZO_OUTDATED_TIMEOUT)
-BREW_BUNDLE_TIMEOUT_DEFAULT=1800
+# A first Brewfile install (Xcode from mas, big pkg casks) can take more than
+# an hour, and mas downloads do not resume: a long limit for it
+BREW_BUNDLE_TIMEOUT_DEFAULT=7200
 OUTDATED_TIMEOUT_DEFAULT=300
 
 # Scoped passwordless sudo for unattended runs (--install-sudoers).
@@ -795,6 +800,26 @@ _dev_tool_present() {
 # Everything else keeps being cleaned on every run.
 CACHE_STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/htotheizzo"
 WEEKLY_CACHE_STAMP="$CACHE_STATE_DIR/last_weekly_cache_clean"
+# Runs in a row whose brew upgrade stopped part-way (see BREW_UPGRADE_TIMED_OUT)
+BREW_STOPPED_RUNS_FILE="$CACHE_STATE_DIR/brew_stopped_runs"
+
+_brew_stopped_runs() {
+  local n
+  n=$(cat "$BREW_STOPPED_RUNS_FILE" 2>/dev/null || true)
+  [[ "$n" =~ ^[0-9]+$ ]] || n=0
+  echo "$n"
+}
+
+# Sets the count of stopped runs in a row; 0 removes the file. A mock run
+# writes nothing.
+_brew_stopped_runs_set() {  # count
+  [[ -z "${MOCK_MODE:-}" ]] || return 0
+  if [[ "$1" -eq 0 ]]; then
+    rm -f "$BREW_STOPPED_RUNS_FILE" 2>/dev/null || true
+  else
+    { mkdir -p "$CACHE_STATE_DIR" && echo "$1" > "$BREW_STOPPED_RUNS_FILE"; } 2>/dev/null || true
+  fi
+}
 WEEKLY_CACHE_CLEAN_DAYS="${WEEKLY_CACHE_CLEAN_DAYS:-7}"
 WEEKLY_CACHE_CLEAN_DUE=""
 
@@ -1019,6 +1044,8 @@ estimate_update_sizes() {
     for info in "${size_info[@]}"; do
       log "  - $info"
     done
+  elif [[ "$tmp" == /dev/null ]]; then
+    log "No size estimate: the listings could not be saved (a mock run saves none)"
   else
     log "No size information available or all packages up to date"
   fi
@@ -1733,9 +1760,12 @@ _brew_upgrades() {  # with_casks
     _mutate_limited "$formula_limit" brew upgrade || _brew_upgrade_exit=$?
     if [[ $_brew_upgrade_exit -ne 0 && $_brew_upgrade_exit -ne 124 ]]; then log "Warning: brew upgrade failed"; fi
   else
-    local _brew_upgrade_log="${TMPDIR:-/tmp}/htotheizzo-brew-upgrade-$(date +%Y%m%d-%H%M%S).log"
-    # A mock run writes no file, not even this log
-    [[ -z "${MOCK_MODE:-}" ]] || _brew_upgrade_log=/dev/null
+    # A mock run writes no file, not even this log. mktemp, not a fixed name:
+    # a redirect to a file that cannot be made would skip brew upgrade itself
+    local _brew_upgrade_log=/dev/null
+    if [[ -z "${MOCK_MODE:-}" ]]; then
+      _brew_upgrade_log=$(mktemp "${TMPDIR:-/tmp}/htotheizzo-brew-upgrade.XXXXXX") || _brew_upgrade_log=/dev/null
+    fi
     local _brew_upgrade_out
     # Into the log file, not $(...): a child brew leaves running cannot keep
     # the run waiting. Kept only when the upgrade failed.
@@ -1753,7 +1783,7 @@ _brew_upgrades() {  # with_casks
       elif [[ $_brew_upgrade_exit -ne 124 ]]; then
         log "Warning: brew upgrade failed"
       fi
-      log "Full brew upgrade log: $_brew_upgrade_log"
+      [[ "$_brew_upgrade_log" == /dev/null ]] || log "Full brew upgrade log: $_brew_upgrade_log"
     fi
   fi
   if [[ $_brew_upgrade_exit -eq 124 || $_brew_upgrade_exit -eq 130 ]]; then BREW_UPGRADE_TIMED_OUT=1; fi
@@ -1771,20 +1801,40 @@ update_homebrew() {
     log "Updating Homebrew..."
   fi
 
+  local _upgraded=""
   if ! offline_skip "brew outdated and brew upgrade (cleanup and brew doctor still run)"; then
     _brew_upgrades "$with_casks"
+    _upgraded=1
   fi
 
-  # After an upgrade stopped part-way, plain cleanup (old versions only):
-  # -s would also scrub the finished downloads the next run can use
-  local _scrub="-s"
+  # After an upgrade stopped part-way, no brew cleanup: even a plain one
+  # deletes the partial (*.incomplete) downloads the next run resumes. After
+  # BREW_STOPPED_RUNS_MAX stopped runs in a row, clean up anyway.
+  local _stops _do_cleanup=1
+  _stops=$(_brew_stopped_runs)
   if (( BREW_UPGRADE_TIMED_OUT == 1 )); then
-    _scrub=""
-    log "brew cleanup without -s: an upgrade stopped part-way, so its finished downloads are kept for the next run"
+    _stops=$((_stops + 1))
+    if (( _stops < BREW_STOPPED_RUNS_MAX )); then
+      _do_cleanup=""
+      _brew_stopped_runs_set "$_stops"
+      log "brew cleanup skipped: an upgrade stopped part-way ($_stops run(s) in a row), so the next run resumes its downloads"
+    else
+      _brew_stopped_runs_set 0
+      log "brew cleanup runs anyway: upgrades stopped part-way $_stops runs in a row"
+    fi
+  elif [[ -z "$_upgraded" ]] && (( _stops > 0 )); then
+    # Offline: keep the stopped run's downloads for the next online run
+    _do_cleanup=""
+    BREW_UPGRADE_TIMED_OUT=1
+    log "brew cleanup skipped: a recent upgrade stopped part-way, so the next online run resumes its downloads"
+  else
+    _brew_stopped_runs_set 0
   fi
-  local _cleanup_out _cleanup_exit=0
-  _cleanup_out=$(mutate brew cleanup ${_scrub:+"$_scrub"} 2>&1) || _cleanup_exit=$?
-  printf '%s\n' "$_cleanup_out"
+  local _cleanup_out="" _cleanup_exit=0
+  if [[ -n "$_do_cleanup" ]]; then
+    _cleanup_out=$(mutate brew cleanup -s 2>&1) || _cleanup_exit=$?
+    printf '%s\n' "$_cleanup_out"
+  fi
   if [[ $_cleanup_exit -ne 0 ]]; then
     if printf '%s\n' "$_cleanup_out" | grep -q "Permission denied"; then
       local _bad_path

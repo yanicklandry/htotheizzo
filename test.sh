@@ -2880,6 +2880,7 @@ test_brew_upgrade_time_limit() {
     log_test "A hanging brew upgrade is stopped at its limit; the run goes on"
 
     local fx="$TEST_DIR/brew-limit" fails="" out rc start took label dir pid verbose mode
+    local stops_file="${XDG_STATE_HOME:-$HOME/.local/state}/htotheizzo/brew_stopped_runs"
     make_brew_limit_stub "$fx/bin"
     dir=$(real_timeout_dir)
     local tty
@@ -2896,6 +2897,7 @@ test_brew_upgrade_time_limit() {
             mkdir -p "$fx/bin" && ln -sf "$dir"/* "$fx/bin/"
         fi
         : > "$fx/calls"; : > "$fx/pids"
+        rm -f "$stops_file"
         start=$SECONDS
         # only_dev_caches too: its Homebrew cache prune must also hold off
         out=$(run_brew_limit_fixture "$fx" "STUB_BREW_MODE=$mode" "VERBOSE_MODE=$verbose" "FIXTURE_TTY=$tty" only_dev_caches=1 \
@@ -2912,10 +2914,11 @@ test_brew_upgrade_time_limit() {
             [[ "$out" =~ \ [0-9]+\.\ Warning:\ brew\ upgrade\ timed\ out\ after\ 2s ]] || fails+=" $label:no-formula-timeout"
         fi
         [[ "$out" == *"Warning: brew upgrade failed"* || "$out" == *"Warning: brew cask upgrade failed"$'\n'* ]] && fails+=" $label:also-failed"
-        # The run goes on: plain cleanup (old versions), finished downloads kept
-        grep -qx "brew cleanup" "$fx/calls" || fails+=" $label:no-plain-cleanup"
-        grep -qE "^brew cleanup (-s|--prune)" "$fx/calls" && fails+=" $label:scrubbed-downloads"
-        [[ "$out" == *"brew cleanup without -s: an upgrade stopped part-way"* ]] || fails+=" $label:no-kept-note"
+        # The run goes on with no brew cleanup at all: even a plain one
+        # deletes the partial (*.incomplete) downloads the next run resumes
+        grep -q "^brew cleanup" "$fx/calls" && fails+=" $label:cleanup-ran"
+        [[ "$out" == *"brew cleanup skipped: an upgrade stopped part-way (1 run(s) in a row)"* ]] || fails+=" $label:no-kept-note"
+        [[ "$(cat "$stops_file" 2>/dev/null)" == 1 ]] || fails+=" $label:stops-not-counted"
         [[ "$out" == *"Homebrew cache kept: an upgrade stopped part-way"* ]] || fails+=" $label:dev-caches-pruned"
         grep -q "^brew autoremove" "$fx/calls" || fails+=" $label:no-autoremove-after"
         grep -q "^brew doctor" "$fx/calls" || fails+=" $label:no-doctor-after"
@@ -2930,6 +2933,32 @@ test_brew_upgrade_time_limit() {
         rm -f "$fx/bin/timeout" "$fx/bin/gtimeout"
     done
     [[ -n "$dir" ]] || log "  (no timeout tool on this machine: bash fallback only)"
+
+    # The 7th stopped run in a row cleans up anyway (the cache cannot grow
+    # forever) and starts the count again
+    mkdir -p "${stops_file%/*}"; echo 6 > "$stops_file"
+    : > "$fx/calls"; : > "$fx/pids"
+    out=$(run_brew_limit_fixture "$fx" STUB_BREW_MODE=hangcask HTOTHEIZZO_BREW_CASK_TIMEOUT=1 2>&1) || fails+=" seventh:exit"
+    grep -qx "brew cleanup -s" "$fx/calls" || fails+=" seventh:no-cleanup"
+    [[ "$out" == *"brew cleanup runs anyway: upgrades stopped part-way 7 runs in a row"* ]] || fails+=" seventh:no-note"
+    [[ -e "$stops_file" ]] && fails+=" seventh:count-kept"
+    while read -r pid; do [[ -n "$pid" ]] && kill -9 "$pid" 2>/dev/null || true; done < "$fx/pids"
+
+    # A run whose upgrades finish cleans up as usual and clears the count
+    echo 2 > "$stops_file"
+    : > "$fx/calls"
+    out=$(run_brew_limit_fixture "$fx" STUB_BREW_MODE=ok 2>&1) || fails+=" done:exit"
+    grep -qx "brew cleanup -s" "$fx/calls" || fails+=" done:no-cleanup"
+    [[ -e "$stops_file" ]] && fails+=" done:count-kept"
+
+    # Offline after a stopped run: the downloads wait for the next online run;
+    # a mock run reads the count but writes nothing
+    echo 2 > "$stops_file"
+    out=$(STUB_PING_EXIT=2 STUB_CURL_EXIT=28 run_mock_full --unattended 2>&1) || fails+=" offline:exit"
+    [[ "$out" == *"brew cleanup skipped: a recent upgrade stopped part-way"* ]] || fails+=" offline:cleaned"
+    [[ "$out" == *"Homebrew cache kept: an upgrade stopped part-way"* || "$out" != *"Homebrew cache:"* ]] || fails+=" offline:pruned"
+    [[ "$(cat "$stops_file" 2>/dev/null)" == 2 ]] || fails+=" offline:count-changed"
+    rm -f "$stops_file"
 
     # A bad limit falls back to the default, and --help names both settings
     out=$(MOCK_MODE=1 skip_file_logging=1 only_brew=1 HTOTHEIZZO_BREW_CASK_TIMEOUT=soon htz 2>&1) || fails+=" bad-limit-exit"
@@ -2989,7 +3018,8 @@ test_run_with_limit_exit_codes() {
     _run_with_limit 1 bash -c 'sleep 30 & echo $! > "$1"; sleep 30' _ "$pidfile" </dev/null && rc=0 || rc=$?
     [[ $rc -eq 124 ]] || fails+=" fallback=$rc"
     # TERM then CONT: done in about the limit, not after the 5s KILL wait
-    (( SECONDS - start < 4 )) || fails+=" fallback-slow=$((SECONDS - start))s"
+    # (under 5s: room for a busy machine, still short of the 6s a KILL takes)
+    (( SECONDS - start < 5 )) || fails+=" fallback-slow=$((SECONDS - start))s"
     pid=$(cat "$pidfile" 2>/dev/null || true)
     if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
         fails+=" fallback-left-child"
