@@ -1920,11 +1920,16 @@ _brew_doctor_items_to_fixes() {
 # End of a warning block: log it as a numbered summary warning with its
 # fixes. One exception: a "deprecated" warning that only lists formulae
 # installed as dependencies (e.g. icu4c versions other formulae still need)
-# has nothing to act on, so it is logged as info, not as a warning.
+# has nothing to act on, so it is logged as info, not as a warning. Same for
+# "formulae have the same name as core formulae": a tap in use (e.g.
+# hashicorp/tap for terraform) ships formulae that share a core name. It only
+# goes away by untapping a tap that is still needed, so it is info too.
 _brew_doctor_end_block() {
   _brew_doctor_items_to_fixes
   if [[ -n "$_BD_HEADLINE" ]]; then
-    if (( _BD_ACTIONABLE == 0 && ${#_BD_FIXES[@]} == 0 && ${#_BD_DEPS[@]} > 0 )); then
+    if [[ "$_BD_HEADLINE" == *"same name as core formulae"* ]]; then
+      log "brew doctor: some tap formulae share a name with core formulae (info; use full tap/name when installing them)"
+    elif (( _BD_ACTIONABLE == 0 && ${#_BD_FIXES[@]} == 0 && ${#_BD_DEPS[@]} > 0 )); then
       log "brew doctor: deprecated dependencies ${_BD_DEPS[*]} (nothing to do until the formulae that need them move on)"
     else
       log "Warning: brew doctor: $_BD_HEADLINE"
