@@ -33,6 +33,11 @@ BREW_UPGRADE_TIMED_OUT=0
 # HTOTHEIZZO_BREW_FORMULA_TIMEOUT.
 BREW_CASK_TIMEOUT_DEFAULT=1800
 BREW_FORMULA_TIMEOUT_DEFAULT=1800
+# Same for brew bundle install (HTOTHEIZZO_BREW_BUNDLE_TIMEOUT) and for the
+# read-only "outdated" listings: brew outdated, npm outdated in the size
+# estimate (HTOTHEIZZO_OUTDATED_TIMEOUT)
+BREW_BUNDLE_TIMEOUT_DEFAULT=1800
+OUTDATED_TIMEOUT_DEFAULT=300
 
 # Scoped passwordless sudo for unattended runs (--install-sudoers).
 # Exact command lines (absolute path + exact arguments) the daily agent may run
@@ -222,6 +227,8 @@ help() {
   echo "  WEEKLY_CACHE_CLEAN_DAYS=N    Days between weekly cache cleans (default 7)"
   echo "  HTOTHEIZZO_BREW_CASK_TIMEOUT=S     Seconds brew upgrade --cask --greedy may take (default $BREW_CASK_TIMEOUT_DEFAULT)"
   echo "  HTOTHEIZZO_BREW_FORMULA_TIMEOUT=S  Seconds brew upgrade (formulae) may take (default $BREW_FORMULA_TIMEOUT_DEFAULT)"
+  echo "  HTOTHEIZZO_BREW_BUNDLE_TIMEOUT=S   Seconds brew bundle install may take (default $BREW_BUNDLE_TIMEOUT_DEFAULT)"
+  echo "  HTOTHEIZZO_OUTDATED_TIMEOUT=S      Seconds brew/npm outdated may take (default $OUTDATED_TIMEOUT_DEFAULT)"
   echo "                               On timeout: a warning, then the run goes on"
   echo "  HTOTHEIZZO_HOUR=H HTOTHEIZZO_MINUTE=M   Daily time for --install-launchd (default 02:00)"
   echo ""
@@ -949,11 +956,26 @@ estimate_update_sizes() {
   log "Estimating update sizes..."
   local total_size_mb=0
   local size_info=()
+  # Each listing is time-limited and read from a file, not $(...), so a
+  # stalled network cannot hold the run here
+  local limit tmp rc
+  limit=$(_limit_from_env HTOTHEIZZO_OUTDATED_TIMEOUT "$OUTDATED_TIMEOUT_DEFAULT")
+  # A mock run writes nothing (not even a temp file): no estimate there
+  tmp=/dev/null
+  if [[ -z "${MOCK_MODE:-}" ]]; then
+    tmp=$(mktemp "${TMPDIR:-/tmp}/htotheizzo-outdated.XXXXXX") || tmp=/dev/null
+  fi
 
   # Homebrew size estimation (macOS/Linux)
   if command -v brew >/dev/null 2>&1; then
     local brew_outdated
-    brew_outdated=$(brew outdated --verbose 2>/dev/null || echo "")
+    rc=0
+    _limited "$limit" brew outdated --verbose >"$tmp" 2>/dev/null || rc=$?
+    brew_outdated=$(cat "$tmp" 2>/dev/null || true)
+    if [[ $rc -eq 124 ]]; then
+      log "Note: brew outdated took over $(_fmt_limit "$limit"); no Homebrew size estimate"
+      brew_outdated=""
+    fi
 
     if [[ -n "$brew_outdated" ]]; then
       # Count outdated packages
@@ -976,12 +998,20 @@ estimate_update_sizes() {
   # npm size check (cross-platform)
   if command -v npm >/dev/null 2>&1; then
     local npm_outdated
-    npm_outdated=$(npm outdated -g --depth=0 2>/dev/null | tail -n +2 | wc -l | xargs || echo "0")
+    rc=0
+    _limited "$limit" npm outdated -g --depth=0 >"$tmp" 2>/dev/null || rc=$?
+    npm_outdated=$(tail -n +2 "$tmp" 2>/dev/null | wc -l | xargs || echo "0")
+    if [[ $rc -eq 124 ]]; then
+      log "Note: npm outdated took over $(_fmt_limit "$limit"); no npm size estimate"
+      npm_outdated=0
+    fi
 
     if [[ $npm_outdated -gt 0 ]]; then
       size_info+=("npm: $npm_outdated packages")
     fi
   fi
+
+  [[ "$tmp" == /dev/null ]] || rm -f "$tmp"
 
   # Display size information
   if [[ ${#size_info[@]} -gt 0 ]]; then
@@ -1619,16 +1649,21 @@ _fmt_limit() {
 
 # mutate, under a time limit (status 124 when the limit was reached)
 _mutate_limited() {  # seconds command [args...]
-  local limit="$1"
-  shift
   if [[ -n "${MOCK_MODE:-}" ]]; then
+    shift
     _mock_log "Would run: $*"
     return 0
   fi
-  # Attended terminal run: keep Ctrl-C and sudo prompts (pkg casks) working
+  _limited "$@"
+}
+
+# _run_with_limit, in the foreground mode for an attended terminal run, so
+# Ctrl-C and sudo prompts (pkg casks) keep working. Read-only commands call
+# it directly; commands that change something go through _mutate_limited.
+_limited() {  # seconds command [args...]
   local _limit_foreground=""
   if [[ -t 0 && -z "$UNATTENDED" ]]; then _limit_foreground=1; fi
-  _run_with_limit "$limit" "$@"
+  _run_with_limit "$@"
 }
 
 # brew outdated and the cask and formula upgrades, each upgrade under its
@@ -1638,7 +1673,14 @@ _brew_upgrades() {  # with_casks
   local with_casks="${1:-false}"
 
   if [[ "$with_casks" == "true" ]]; then
-    brew outdated --greedy || log "Warning: brew outdated failed"
+    local outdated_limit outdated_rc=0
+    outdated_limit=$(_limit_from_env HTOTHEIZZO_OUTDATED_TIMEOUT "$OUTDATED_TIMEOUT_DEFAULT")
+    _limited "$outdated_limit" brew outdated --greedy || outdated_rc=$?
+    if [[ $outdated_rc -eq 124 ]]; then
+      log "Warning: brew outdated --greedy timed out after $(_fmt_limit "$outdated_limit") and was stopped (limit: HTOTHEIZZO_OUTDATED_TIMEOUT); going on with the upgrades"
+    elif [[ $outdated_rc -ne 0 ]]; then
+      log "Warning: brew outdated failed"
+    fi
 
     local cask_limit cask_output="" cask_exit_code=0
     cask_limit=$(_limit_from_env HTOTHEIZZO_BREW_CASK_TIMEOUT "$BREW_CASK_TIMEOUT_DEFAULT")
@@ -1647,8 +1689,11 @@ _brew_upgrades() {  # with_casks
     else
       # Capture cask upgrade output to extract error details. Into a file, not
       # $(...): a child brew leaves running cannot keep the run waiting.
-      local cask_tmp
-      cask_tmp=$(mktemp "${TMPDIR:-/tmp}/htotheizzo-cask.XXXXXX") || cask_tmp=/dev/null
+      # A mock run writes no file, not even a temp file
+      local cask_tmp=/dev/null
+      if [[ -z "${MOCK_MODE:-}" ]]; then
+        cask_tmp=$(mktemp "${TMPDIR:-/tmp}/htotheizzo-cask.XXXXXX") || cask_tmp=/dev/null
+      fi
       _mutate_limited "$cask_limit" brew upgrade --cask --greedy >"$cask_tmp" 2>&1 || cask_exit_code=$?
       cask_output=$(cat "$cask_tmp" 2>/dev/null || true)
       [[ "$cask_tmp" == /dev/null ]] || rm -f "$cask_tmp"
@@ -1689,6 +1734,8 @@ _brew_upgrades() {  # with_casks
     if [[ $_brew_upgrade_exit -ne 0 && $_brew_upgrade_exit -ne 124 ]]; then log "Warning: brew upgrade failed"; fi
   else
     local _brew_upgrade_log="${TMPDIR:-/tmp}/htotheizzo-brew-upgrade-$(date +%Y%m%d-%H%M%S).log"
+    # A mock run writes no file, not even this log
+    [[ -z "${MOCK_MODE:-}" ]] || _brew_upgrade_log=/dev/null
     local _brew_upgrade_out
     # Into the log file, not $(...): a child brew leaves running cannot keep
     # the run waiting. Kept only when the upgrade failed.
@@ -1696,7 +1743,7 @@ _brew_upgrades() {  # with_casks
     _brew_upgrade_out=$(cat "$_brew_upgrade_log" 2>/dev/null || true)
     printf '%s\n' "$_brew_upgrade_out" | grep -E "^(==>|Error:|Warning:|✔|✘)" || true
     if [[ $_brew_upgrade_exit -eq 0 ]]; then
-      rm -f "$_brew_upgrade_log"
+      [[ "$_brew_upgrade_log" == /dev/null ]] || rm -f "$_brew_upgrade_log"
     else
       local _failed_pkgs
       # No "Error:" line (a timeout, a crash) must not end the run (pipefail)
@@ -1761,7 +1808,18 @@ update_homebrew() {
     log "Checking Brewfile: $brewfile"
     if ! brew bundle check --file="$brewfile" 2>/dev/null; then
       if ! offline_skip "brew bundle install"; then
-        mutate brew bundle install --file="$brewfile" || log "Warning: brew bundle install failed"
+        local bundle_limit bundle_rc=0
+        bundle_limit=$(_limit_from_env HTOTHEIZZO_BREW_BUNDLE_TIMEOUT "$BREW_BUNDLE_TIMEOUT_DEFAULT")
+        _mutate_limited "$bundle_limit" brew bundle install --file="$brewfile" || bundle_rc=$?
+        if [[ $bundle_rc -eq 124 || $bundle_rc -eq 130 ]]; then
+          # Stopped part-way: the later cache prune keeps its downloads too
+          BREW_UPGRADE_TIMED_OUT=1
+        fi
+        if [[ $bundle_rc -eq 124 ]]; then
+          log "Warning: brew bundle install timed out after $(_fmt_limit "$bundle_limit") and was stopped (limit: HTOTHEIZZO_BREW_BUNDLE_TIMEOUT); going on with the rest of the run"
+        elif [[ $bundle_rc -ne 0 ]]; then
+          log "Warning: brew bundle install failed"
+        fi
       fi
     else
       log "Brewfile is up to date"

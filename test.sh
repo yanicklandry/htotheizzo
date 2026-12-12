@@ -2802,13 +2802,32 @@ test_network_probe_no_false_negative() {
 #   hang     both upgrades start a child and wait 20s (a stalled download);
 #            every pid goes to $STUB_BREW_PIDS so the test can look for leftovers
 #   hangcask only the cask upgrade hangs
+#   hangoutdated  brew outdated (any form) hangs
+#   hangbundle    brew bundle check says "install needed", and the install hangs
 #   dupfail  the cask upgrade fails and names each cask twice, as brew does
 make_brew_limit_stub() {  # bin_dir
     mkdir -p "$1"
     cat > "$1/brew" <<'STUB'
 #!/bin/bash
 echo "brew $*" >> "${STUB_BREW_CALLS:-/dev/null}"
+hang() {
+  echo $$ >> "$STUB_BREW_PIDS"
+  sleep 20 & echo $! >> "$STUB_BREW_PIDS"
+  wait
+}
 case "$*" in
+  outdated*)
+    [[ "${STUB_BREW_MODE:-}" == hangoutdated ]] && hang
+    exit 0
+    ;;
+  "bundle check"*)
+    [[ "${STUB_BREW_MODE:-}" == hangbundle ]] && exit 1
+    exit 0
+    ;;
+  "bundle install"*)
+    [[ "${STUB_BREW_MODE:-}" == hangbundle ]] && hang
+    exit 0
+    ;;
   "upgrade --cask --greedy"|upgrade)
     case "${STUB_BREW_MODE:-}" in
       hang|hangcask)
@@ -3006,7 +3025,7 @@ test_brew_limit_foreground_choice() {
     # shellcheck disable=SC2016  # the $ lines expand in the driver, not here
     {
         echo 'set -euo pipefail; MOCK_MODE=""; UNATTENDED="${UNATTENDED:-}"'
-        sed -n '/^_mutate_limited() {/,/^}/p' htotheizzo.sh
+        sed -n '/^_mutate_limited() {/,/^}/p; /^_limited() {/,/^}/p' htotheizzo.sh
         echo '_run_with_limit() { echo "fg=[${_limit_foreground:-}]"; }'
         echo '_mutate_limited 5 brew upgrade'
     } > "$drv"
@@ -3022,6 +3041,67 @@ test_brew_limit_foreground_choice() {
         log_pass "Foreground with a terminal; full limit under --unattended or without a terminal"
     else
         log_fail "Foreground choice:$fails"
+    fi
+}
+
+# brew outdated, brew bundle install and the size estimate's listings have
+# a time limit too
+test_brew_listing_time_limits() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "A hanging brew outdated or brew bundle install is stopped; the run goes on"
+
+    local fx="$TEST_DIR/brew-list-limit" fails="" out rc start took pid
+    make_brew_limit_stub "$fx/bin"
+
+    # brew outdated --greedy before the upgrades
+    : > "$fx/calls"; : > "$fx/pids"
+    start=$SECONDS
+    out=$(run_brew_limit_fixture "$fx" STUB_BREW_MODE=hangoutdated HTOTHEIZZO_OUTDATED_TIMEOUT=2 2>&1) && rc=0 || rc=$?
+    took=$((SECONDS - start))
+    [[ $rc -eq 0 ]] || fails+=" outdated:exit=$rc"
+    (( took < 15 )) || fails+=" outdated:took=${took}s"
+    [[ "$out" =~ \ [0-9]+\.\ Warning:\ brew\ outdated\ --greedy\ timed\ out\ after\ 2s ]] || fails+=" outdated:no-warning"
+    grep -q "^brew upgrade --cask --greedy" "$fx/calls" || fails+=" outdated:no-upgrade-after"
+
+    # The size estimate (health checks, so a full mock run)
+    : > "$fx/calls"
+    start=$SECONDS
+    out=$(PATH="$fx/bin:$PATH" STUB_BREW_MODE=hangoutdated HTOTHEIZZO_OUTDATED_TIMEOUT=2 \
+        STUB_BREW_CALLS="$fx/calls" STUB_BREW_PIDS="$fx/pids" run_mock_full </dev/null 2>&1) && rc=0 || rc=$?
+    took=$((SECONDS - start))
+    [[ $rc -eq 0 ]] || fails+=" estimate:exit=$rc"
+    (( took < 20 )) || fails+=" estimate:took=${took}s"
+    [[ "$out" == *"Note: brew outdated took over 2s; no Homebrew size estimate"* ]] || fails+=" estimate:no-note"
+    [[ "$out" == *"Updates completed"* ]] || fails+=" estimate:no-summary"
+
+    # brew bundle install after the upgrades
+    echo 'brew "jq"' > "$HOME/Brewfile"
+    : > "$fx/calls"
+    start=$SECONDS
+    out=$(run_brew_limit_fixture "$fx" STUB_BREW_MODE=hangbundle only_dev_caches=1 HTOTHEIZZO_BREW_BUNDLE_TIMEOUT=2 2>&1) && rc=0 || rc=$?
+    took=$((SECONDS - start))
+    rm -f "$HOME/Brewfile"
+    [[ $rc -eq 0 ]] || fails+=" bundle:exit=$rc"
+    (( took < 15 )) || fails+=" bundle:took=${took}s"
+    [[ "$out" =~ \ [0-9]+\.\ Warning:\ brew\ bundle\ install\ timed\ out\ after\ 2s ]] || fails+=" bundle:no-warning"
+    [[ "$out" == *"Warning: brew bundle install failed"* ]] && fails+=" bundle:also-failed"
+    grep -q "^brew doctor" "$fx/calls" || fails+=" bundle:no-doctor-after"
+    [[ "$out" == *"Homebrew cache kept: an upgrade stopped part-way"* ]] || fails+=" bundle:cache-pruned"
+
+    while read -r pid; do
+        if [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null; then
+            fails+=" left-running[$pid]"
+            kill -9 "$pid" 2>/dev/null || true
+        fi
+    done < "$fx/pids"
+    out=$(htz --help 2>&1) || true
+    [[ "$out" == *"HTOTHEIZZO_BREW_BUNDLE_TIMEOUT"* && "$out" == *"HTOTHEIZZO_OUTDATED_TIMEOUT"* ]] || fails+=" help"
+    rm -rf "$fx"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "brew outdated, the size estimate and brew bundle install each stopped after 2s; the run went on"
+    else
+        log_fail "brew listing time limits:$fails"
     fi
 }
 
@@ -3084,6 +3164,7 @@ run_offline_guard_tests() {
     test_brew_upgrade_time_limit
     test_run_with_limit_exit_codes
     test_brew_limit_foreground_choice
+    test_brew_listing_time_limits
     test_cask_failure_names_once
     test_sparkle_filter_without_brew_section
 }
