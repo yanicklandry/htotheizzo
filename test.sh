@@ -1434,7 +1434,7 @@ test_mock_containment() {
         "nvm install stable" "pip install -U --user" "pip3 install -U --user" "python3 -m pip install" \
         "rustup update" "cargo install-update -a" "cargo cache --autoclean" "pnpm update -g" "deno upgrade" \
         "composer global update" "docker system prune -af --volumes" "docker builder prune -f" \
-        "asdf update" "conda update --all -y" "mamba update --all -y" "update_plugins all" "go install" \
+        "asdf update" "conda update --all -y" "mamba update --all -y" "update_plugins all" \
         "uv self update" "uv cache" "gh extension upgrade --all" "gcloud components update" "az upgrade --yes" \
         "sudo port selfupdate" "nix-env -u" "mise upgrade" "proto upgrade" "pkgx --sync" "zinit update --all" \
         "antigen update" "tldr --update" "rvm get stable" "gem update" "gem cleanup" \
@@ -1512,6 +1512,38 @@ test_static_guards() {
     fi
 }
 
+test_go_toolchain_not_self_updated() {
+    TESTS_RUN=$((TESTS_RUN + 1))
+    log_test "Go step never runs go install and tells a Homebrew Go from others"
+
+    local fx="$TEST_DIR/go-step" out fails=""
+    mkdir -p "$fx/Cellar/go/1.0/bin" "$fx/Cellar/mise/1.0/bin" "$fx/bin" "$fx/shims"
+    # A copy, not a link: the script resolves symlinks to find the Cellar
+    cp "$TEST_DIR/stub" "$fx/Cellar/go/1.0/bin/go"
+    ln -s ../Cellar/go/1.0/bin/go "$fx/bin/go"
+    cp "$TEST_DIR/stub" "$fx/Cellar/mise/1.0/bin/mise"
+    ln -s ../Cellar/mise/1.0/bin/mise "$fx/shims/go"
+
+    # Mock mode logs every mutating step, so a go install would show up in out
+    out=$(PATH="$fx/bin:$PATH" MOCK_MODE=1 only_go=1 skip_file_logging=1 htz 2>&1) || fails+=" brew-exit=$?"
+    [[ "$out" == *"Skipping Go toolchain update (managed by Homebrew)"* ]] || fails+=" brew-not-detected"
+    [[ "$out" == *"go install"* ]] && fails+=" brew-go-install"
+    out=$(MOCK_MODE=1 only_go=1 skip_file_logging=1 htz 2>&1) || fails+=" other-exit=$?"
+    [[ "$out" == *"Note: Go cannot update itself"* ]] || fails+=" other-no-note"
+    [[ "$out" == *"managed by Homebrew"* ]] && fails+=" other-seen-as-brew"
+    [[ "$out" == *"go install"* ]] && fails+=" other-go-install"
+    # A shim of a brewed version manager is not a Homebrew Go
+    out=$(PATH="$fx/shims:$PATH" MOCK_MODE=1 only_go=1 skip_file_logging=1 htz 2>&1) || fails+=" shim-exit=$?"
+    [[ "$out" == *"Note: Go cannot update itself"* ]] || fails+=" shim-no-note"
+    rm -rf "$fx"
+
+    if [[ -z "$fails" ]]; then
+        log_pass "Homebrew Go skipped, other Go noted, no go install"
+    else
+        log_fail "Go step:$fails"
+    fi
+}
+
 run_containment_tests() {
     log_section "Mock Mode Containment"
     test_static_guards
@@ -1519,6 +1551,7 @@ run_containment_tests() {
     test_only_mode_detection
     test_mock_containment
     test_mock_setup_flags
+    test_go_toolchain_not_self_updated
 }
 
 # ============================================================================

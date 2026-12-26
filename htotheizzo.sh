@@ -3133,8 +3133,14 @@ update() {
 
   # Go/Golang updates
   if command_exists go; then
-    log "Updating Go toolchain..."
-    mutate go install golang.org/dl/go@latest || log "Warning: go toolchain update failed"
+    # Go has no self-update command. Resolve symlinks to spot a Homebrew Go:
+    # the official installer also lives under /usr/local (/usr/local/go), and
+    # a mise shim resolves to Cellar/mise, whose Go brew does not update.
+    if [[ "$(realpath "$(command -v go)" 2>/dev/null)" =~ /Cellar/go(@[^/]+)?/ ]]; then
+      log "Skipping Go toolchain update (managed by Homebrew)"
+    else
+      log "Note: Go cannot update itself; update it with the tool that installed it, or from https://go.dev/dl/"
+    fi
 
     # Update globally installed go packages (if any)
     if [[ -d "$HOME/go/bin" ]]; then
